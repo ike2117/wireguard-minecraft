@@ -2,10 +2,10 @@ package com.github.ike2117.wireguard.neoforge;
 
 import com.github.ike2117.wireguard.command.ReflectiveBrigadierRegistrar;
 import com.github.ike2117.wireguard.command.WireGuardCommandHandler;
+import com.github.ike2117.wireguard.platform.PublicReflection;
 import com.github.ike2117.wireguard.platform.WireGuardBootstrapSupport;
 import com.github.ike2117.wireguard.platform.WireGuardLogger;
 import com.github.ike2117.wireguard.platform.WireGuardPlatform;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.function.Consumer;
@@ -26,8 +26,12 @@ public final class NeoForgeWireGuardBootstrap implements WireGuardPlatform {
     private final WireGuardCommandHandler commandHandler = new WireGuardCommandHandler(this, support);
 
     public NeoForgeWireGuardBootstrap() {
+        if (PublicReflection.isPhysicalClient("net.neoforged.fml.loading.FMLEnvironment")) {
+            return; // Server-side only: never tunnel a client's integrated server.
+        }
         if (!registerNeoForgeServerEvents()) {
-            support.startFromConfig();
+            // Fallback if the event API differs; the JVM shutdown hook handles cleanup.
+            commandHandler.startAsync();
         }
     }
 
@@ -79,41 +83,38 @@ public final class NeoForgeWireGuardBootstrap implements WireGuardPlatform {
 
     private boolean registerNeoForgeServerEvents() {
         try {
-            Class<?> neoForge = Class.forName("net.neoforged.neoforge.common.NeoForge");
-            Field busField = neoForge.getField("EVENT_BUS");
-            Object eventBus = busField.get(null);
-
             Class<?> startingClass = Class.forName("net.neoforged.neoforge.event.server.ServerStartingEvent");
             Class<?> stoppingClass = Class.forName("net.neoforged.neoforge.event.server.ServerStoppingEvent");
-
-            registerTypedListener(eventBus, startingClass, event -> support.startFromConfig());
-            registerTypedListener(eventBus, stoppingClass, event -> {
-                support.stop();
+            addListener(stoppingClass, event -> {
+                support.close();
                 commandHandler.close();
             });
-
-            try {
-                Class<?> registerCommandsClass = Class.forName("net.neoforged.neoforge.event.RegisterCommandsEvent");
-                registerTypedListener(eventBus, registerCommandsClass, event -> {
-                    try {
-                        Object dispatcher = event.getClass().getMethod("getDispatcher").invoke(event);
-                        ReflectiveBrigadierRegistrar.register(dispatcher, commandHandler, logger());
-                    } catch (Throwable ignored) {
-                        // Best-effort command registration.
-                    }
-                });
-            } catch (Throwable ignored) {
-                // Command registration event optional.
-            }
-            return true;
-        } catch (Throwable ignored) {
+            addListener(startingClass, event -> commandHandler.startAsync());
+        } catch (Throwable t) {
+            logger().warn("Could not register server lifecycle listeners: " + PublicReflection.describe(t));
             return false;
+        }
+        try {
+            addListener(Class.forName("net.neoforged.neoforge.event.RegisterCommandsEvent"), this::registerCommands);
+        } catch (Throwable t) {
+            logger().warn("Could not register /wireguard commands: " + PublicReflection.describe(t));
+        }
+        return true;
+    }
+
+    private void registerCommands(Object event) {
+        try {
+            Object dispatcher = event.getClass().getMethod("getDispatcher").invoke(event);
+            ReflectiveBrigadierRegistrar.register(dispatcher, commandHandler, logger());
+        } catch (Throwable t) {
+            logger().warn("Could not register /wireguard commands: " + PublicReflection.describe(t));
         }
     }
 
-    private static void registerTypedListener(Object eventBus, Class<?> eventClass, Consumer<Object> handler)
-        throws Exception {
-        Method addListener = eventBus.getClass().getMethod("addListener", Class.class, Consumer.class);
-        addListener.invoke(eventBus, eventClass, handler);
+    private static void addListener(Class<?> eventClass, Consumer<Object> listener)
+        throws ReflectiveOperationException {
+        Object bus = Class.forName("net.neoforged.neoforge.common.NeoForge").getField("EVENT_BUS").get(null);
+        PublicReflection.findMethod(bus.getClass(), "addListener", Class.class, Consumer.class)
+            .invoke(bus, eventClass, listener);
     }
 }

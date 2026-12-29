@@ -2,12 +2,10 @@ package com.github.ike2117.wireguard.fabric;
 
 import com.github.ike2117.wireguard.command.ReflectiveBrigadierRegistrar;
 import com.github.ike2117.wireguard.command.WireGuardCommandHandler;
+import com.github.ike2117.wireguard.platform.PublicReflection;
 import com.github.ike2117.wireguard.platform.WireGuardBootstrapSupport;
 import com.github.ike2117.wireguard.platform.WireGuardLogger;
 import com.github.ike2117.wireguard.platform.WireGuardPlatform;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -28,7 +26,7 @@ public final class FabricWireGuardBootstrap implements DedicatedServerModInitial
     public void onInitializeServer() {
         registerFabricApiStoppingHook();
         registerFabricApiCommandHook();
-        support.startFromConfig();
+        commandHandler.startAsync();
     }
 
     public WireGuardBootstrapSupport support() {
@@ -83,49 +81,43 @@ public final class FabricWireGuardBootstrap implements DedicatedServerModInitial
             Class<?> callbackClass = Class.forName(
                 "net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents$ServerStopping"
             );
-            Field stoppingField = eventsClass.getField("SERVER_STOPPING");
-            Object eventObj = stoppingField.get(null);
-            Method registerMethod = eventObj.getClass().getMethod("register", Object.class);
-            Object proxy = Proxy.newProxyInstance(
-                callbackClass.getClassLoader(),
-                new Class<?>[] { callbackClass },
-                (p, method, args) -> {
-                    if ("onServerStopping".equals(method.getName())) {
-                        support.stop();
-                        commandHandler.close();
-                    }
-                    return null;
-                }
-            );
-            registerMethod.invoke(eventObj, proxy);
-        } catch (Throwable ignored) {
+            Object callback = PublicReflection.proxy(callbackClass, (proxy, method, args) -> {
+                support.close();
+                commandHandler.close();
+                return null;
+            });
+            PublicReflection.registerFabricCallback(eventsClass.getField("SERVER_STOPPING").get(null), callback);
+        } catch (ClassNotFoundException ignored) {
             // Fabric API is optional; JVM shutdown hook in WireProxyManager handles cleanup.
+        } catch (Throwable t) {
+            logger().warn("Could not hook Fabric server shutdown: " + PublicReflection.describe(t));
         }
     }
 
     /**
-     * Reflectively hooks Fabric API's {@code CommandRegistrationCallback.EVENT} (v2) when present
-     * to register OP/console-gated {@code /wireguard} and {@code /wg} commands.
+     * Reflectively hooks Fabric API's {@code CommandRegistrationCallback.EVENT} (v2 on MC 1.19+, v1 on MC 1.18)
+     * when present to register OP/console-gated {@code /wireguard} and {@code /wg} commands.
      */
     private void registerFabricApiCommandHook() {
-        try {
-            Class<?> callbackClass = Class.forName("net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback");
-            Field eventField = callbackClass.getField("EVENT");
-            Object eventObj = eventField.get(null);
-            Method registerMethod = eventObj.getClass().getMethod("register", Object.class);
-            Object proxy = Proxy.newProxyInstance(
-                callbackClass.getClassLoader(),
-                new Class<?>[] { callbackClass },
-                (p, method, args) -> {
-                    if ("register".equals(method.getName()) && args != null && args.length >= 1) {
-                        ReflectiveBrigadierRegistrar.register(args[0], commandHandler, logger());
-                    }
+        for (String version : new String[] { "v2", "v1" }) {
+            try {
+                Class<?> callbackClass = Class.forName(
+                    "net.fabricmc.fabric.api.command." + version + ".CommandRegistrationCallback"
+                );
+                // The dispatcher is the first argument in both API versions.
+                Object callback = PublicReflection.proxy(callbackClass, (proxy, method, args) -> {
+                    ReflectiveBrigadierRegistrar.register(args[0], commandHandler, logger());
                     return null;
-                }
-            );
-            registerMethod.invoke(eventObj, proxy);
-        } catch (Throwable ignored) {
-            // Fabric API command-api-v2 is optional.
+                });
+                PublicReflection.registerFabricCallback(callbackClass.getField("EVENT").get(null), callback);
+                return;
+            } catch (ClassNotFoundException ignored) {
+                // Try the older API; without Fabric API there are simply no commands.
+            } catch (Throwable t) {
+                logger().warn("Could not register Fabric commands: " + PublicReflection.describe(t));
+                return;
+            }
         }
+        logger().info("Fabric API not found; /wireguard commands are unavailable.");
     }
 }

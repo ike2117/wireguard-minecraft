@@ -37,6 +37,11 @@ public final class WireGuardBootstrapSupport {
         manager.stop();
     }
 
+    /** Permanently stops the tunnel; later or still-queued starts are ignored. */
+    public void close() {
+        manager.close();
+    }
+
     public String formatStatus() {
         WireProxyStatus s = manager.status();
         StringBuilder sb = new StringBuilder();

@@ -1,8 +1,8 @@
 package com.github.ike2117.wireguard.command;
 
+import com.github.ike2117.wireguard.platform.PublicReflection;
 import com.github.ike2117.wireguard.platform.WireGuardLogger;
 import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -45,30 +45,29 @@ public final class ReflectiveBrigadierRegistrar {
             for (String rootName : new String[] { "wireguard", "wg" }) {
                 Object root = literalMethod.invoke(null, rootName);
                 requiresMethod.invoke(root, opOrConsoleCheck);
-                executesMethod.invoke(root, createCommandProxy(cl, commandClass, handler, "status", logger));
+                executesMethod.invoke(root, createCommandProxy(commandClass, handler, "status", logger));
 
                 for (String sub : WireGuardCommandHandler.SUBCOMMANDS) {
                     Object child = literalMethod.invoke(null, sub);
-                    executesMethod.invoke(child, createCommandProxy(cl, commandClass, handler, sub, logger));
+                    executesMethod.invoke(child, createCommandProxy(commandClass, handler, sub, logger));
                     thenMethod.invoke(root, child);
                 }
                 registerMethod.invoke(dispatcher, root);
             }
             return true;
         } catch (Throwable t) {
-            logger.warn("Could not register Brigadier /wireguard commands reflectively: " + t.getMessage());
+            logger.warn("Could not register Brigadier /wireguard commands reflectively: " + PublicReflection.describe(t));
             return false;
         }
     }
 
     private static Object createCommandProxy(
-        ClassLoader cl,
         Class<?> commandClass,
         WireGuardCommandHandler handler,
         String subcommand,
         WireGuardLogger logger
     ) {
-        return Proxy.newProxyInstance(cl, new Class<?>[] { commandClass }, (proxy, method, args) -> {
+        return PublicReflection.proxy(commandClass, (proxy, method, args) -> {
             if ("run".equals(method.getName()) && args != null && args.length == 1) {
                 Object context = args[0];
                 Object source = context.getClass().getMethod("getSource").invoke(context);
@@ -81,30 +80,57 @@ public final class ReflectiveBrigadierRegistrar {
     }
 
     /**
-     * Checks OP level {@code >= 2} across Mojang (Forge/NeoForge), Yarn (Fabric dev), and Intermediary (Fabric runtime)
-     * mappings. Fails closed ({@code false}) if no known permission method can be resolved.
+     * Checks OP level {@code >= 2} across Mojang (Forge 1.20.6+/NeoForge), SRG (Forge up to 1.20.4), Yarn (Fabric dev)
+     * and Intermediary (Fabric runtime) names, including the permission-set API that replaced numeric levels in
+     * MC 1.21.11. Fails closed ({@code false}) if no known permission method can be resolved.
      */
-    private static boolean hasOperatorPermission(Object source) {
+    static boolean hasOperatorPermission(Object source) {
         if (source == null) {
             return false;
         }
         String[] candidateMethods = {
-            "hasPermission",       // Mojang mappings (Forge / NeoForge)
+            "hasPermission",       // Mojang mappings (Forge 1.20.6+ / NeoForge)
+            "m_6761_",             // SRG (Forge 1.17-1.20.4 production runtime)
             "hasPermissionLevel",  // Fabric Yarn mappings
             "method_9259"          // Fabric Intermediary (ServerCommandSource#hasPermissionLevel)
         };
         for (String name : candidateMethods) {
             try {
                 Method m = source.getClass().getMethod(name, int.class);
-                Object result = m.invoke(source, REQUIRED_OP_LEVEL);
-                if (result instanceof Boolean allowed) {
-                    return allowed;
-                }
+                return Boolean.TRUE.equals(m.invoke(source, REQUIRED_OP_LEVEL));
             } catch (NoSuchMethodException ignored) {
                 // Try next mapping name
             } catch (Throwable ignored) {
                 return false;
             }
+        }
+        // MC 1.21.11+: source.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)
+        return hasGamemasterPermission(
+                source, "permissions", "net.minecraft.server.permissions.Permissions", "COMMANDS_GAMEMASTER")
+            || hasGamemasterPermission(source, "method_75037", "net.minecraft.class_12099", "field_63210");
+    }
+
+    private static boolean hasGamemasterPermission(
+        Object source,
+        String permissionsMethod,
+        String permissionsClass,
+        String gamemasterField
+    ) {
+        try {
+            Method accessor = source.getClass().getMethod(permissionsMethod);
+            Object permissionSet = accessor.invoke(source);
+            Object gamemaster = Class.forName(permissionsClass, true, source.getClass().getClassLoader())
+                .getField(gamemasterField).get(null);
+            // Resolve on the declared interface; the runtime permission set is typically a lambda.
+            for (Method m : accessor.getReturnType().getMethods()) {
+                if (m.getName().equals("hasPermission")
+                    && m.getParameterCount() == 1
+                    && m.getParameterTypes()[0].isInstance(gamemaster)) {
+                    return Boolean.TRUE.equals(m.invoke(permissionSet, gamemaster));
+                }
+            }
+        } catch (Throwable ignored) {
+            // Not this Minecraft version; fail closed.
         }
         return false;
     }
@@ -117,29 +143,17 @@ public final class ReflectiveBrigadierRegistrar {
         ClassLoader cl = source.getClass().getClassLoader();
         Object textComponent = createTextComponent(cl, message);
         if (textComponent != null) {
-            // Mojang 1.20+: CommandSourceStack#sendSuccess(Supplier<Component>, boolean)
-            if (tryInvokeSupplierFeedback(source, "sendSuccess", textComponent)) {
-                return;
+            // Mojang, SRG, Yarn and Intermediary names of sendSuccess(Supplier<Component>, boolean) (MC 1.20+)
+            for (String name : new String[] { "sendSuccess", "m_288197_", "sendFeedback", "method_9226" }) {
+                if (tryInvokeSupplierFeedback(source, name, textComponent)) {
+                    return;
+                }
             }
-            // Fabric Yarn 1.20+: ServerCommandSource#sendFeedback(Supplier<Text>, boolean)
-            if (tryInvokeSupplierFeedback(source, "sendFeedback", textComponent)) {
-                return;
-            }
-            // Fabric Intermediary 1.20+: ServerCommandSource#method_9226(Supplier<Text>, boolean)
-            if (tryInvokeSupplierFeedback(source, "method_9226", textComponent)) {
-                return;
-            }
-            // Mojang 1.18-1.19: CommandSourceStack#sendSuccess(Component, boolean)
-            if (tryInvokeDirectFeedback(source, "sendSuccess", textComponent)) {
-                return;
-            }
-            // Fabric Yarn 1.18-1.19: ServerCommandSource#sendFeedback(Text, boolean)
-            if (tryInvokeDirectFeedback(source, "sendFeedback", textComponent)) {
-                return;
-            }
-            // Fabric Intermediary 1.18-1.19: ServerCommandSource#method_9226(Text, boolean)
-            if (tryInvokeDirectFeedback(source, "method_9226", textComponent)) {
-                return;
+            // Same for sendSuccess(Component, boolean) (MC 1.18-1.19)
+            for (String name : new String[] { "sendSuccess", "m_81354_", "sendFeedback", "method_9226" }) {
+                if (tryInvokeDirectFeedback(source, name, textComponent)) {
+                    return;
+                }
             }
         }
         logger.info(message);
@@ -148,10 +162,12 @@ public final class ReflectiveBrigadierRegistrar {
     private static Object createTextComponent(ClassLoader cl, String message) {
         String[][] factories = {
             { "net.minecraft.network.chat.Component", "literal" },      // Mojang 1.19+
+            { "net.minecraft.network.chat.Component", "m_237113_" },    // SRG 1.19-1.20.4
             { "net.minecraft.text.Text", "literal" },                   // Fabric Yarn 1.19+
             { "net.minecraft.class_2561", "method_43470" },             // Fabric Intermediary 1.19+
-            { "net.minecraft.network.chat.TextComponent", "<init>" },   // Mojang 1.18
-            { "net.minecraft.text.LiteralText", "<init>" }              // Fabric Yarn 1.18
+            { "net.minecraft.network.chat.TextComponent", "<init>" },   // Mojang/SRG 1.18
+            { "net.minecraft.text.LiteralText", "<init>" },             // Fabric Yarn 1.18
+            { "net.minecraft.class_2585", "<init>" }                    // Fabric Intermediary 1.18
         };
         for (String[] pair : factories) {
             try {

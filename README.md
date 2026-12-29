@@ -1,6 +1,6 @@
 # WireGuard Minecraft
 
-A cross-platform **userspace WireGuard (`wireproxy`) wrapper** for Minecraft servers, designed for **meshing servers across different sites**, **exposing multi-port services** (Minecraft TCP, RCON, Query, Simple Voice Chat UDP), or **connecting to a remote proxy** without requiring root privileges, kernel modules, or OS-level TUN interfaces.
+A cross-platform **userspace WireGuard (`wireproxy`) wrapper** for Minecraft servers, designed for **meshing servers across different sites**, **exposing TCP services** (Minecraft, RCON), or **connecting to a remote proxy** without requiring root privileges, kernel modules, or OS-level TUN interfaces.
 
 > **Status:** `wireproxy` subprocess wrapper, SHA-256 binary extraction, config/env resolution, watchdog, OP/console commands, and single universal polyglot JAR implemented (`0.1.0-SNAPSHOT`). Private repository.
 
@@ -33,7 +33,7 @@ Platform descriptors coexisting in the universal JAR:
 
 On first boot, a default `wireproxy.conf` is generated in the platform config directory. If placeholder keys or example endpoints are detected, the plugin logs a clear warning and **halts tunnel startup gracefully without crashing the server**.
 
-All valid `wireproxy` sections and directives (`[TCPServerTunnel]`, `[UDPServerTunnel]`, `[TCPClientTunnel]`, `[UDPClientTunnel]`, `[Socks5]`, `[http]`, etc.) are passed through raw untouched:
+All valid `wireproxy` sections and directives (`[TCPServerTunnel]`, `[TCPClientTunnel]`, `[UDPProxyTunnel]`, `[Socks5]`, `[http]`, `WGConfig`, etc.) are passed through raw untouched:
 
 ```ini
 [Interface]
@@ -48,26 +48,26 @@ Endpoint = wg.example.com:51820
 AllowedIPs = 10.66.66.0/24
 PersistentKeepalive = 25
 
-# Expose the local Minecraft server (127.0.0.1:25565) over the WireGuard mesh/proxy IP:
+# Expose the local Minecraft server (127.0.0.1:25565) on port 25565 of this WireGuard address:
 [TCPServerTunnel]
-BindAddress = 10.66.66.2:25565
+ListenPort = 25565
 Target = 127.0.0.1:25565
 
 # Optional: RCON (TCP 25575)
 # [TCPServerTunnel]
-# BindAddress = 10.66.66.2:25575
+# ListenPort = 25575
 # Target = 127.0.0.1:25575
 
-# Optional: Minecraft Query (UDP 25565)
-# [UDPServerTunnel]
-# BindAddress = 10.66.66.2:25565
-# Target = 127.0.0.1:25565
-
-# Optional: Simple Voice Chat (UDP 24454)
-# [UDPServerTunnel]
-# BindAddress = 10.66.66.2:24454
-# Target = 127.0.0.1:24454
+# Optional: Outbound UDP tunnel to a remote mesh peer
+# [UDPProxyTunnel]
+# BindAddress = 127.0.0.1:24454
+# Target = 10.66.66.1:24454
+# InactivityTimeout = 60
 ```
+
+> **UDP limitation:** `wireproxy` 1.1.3 has no `[UDPServerTunnel]`; it silently ignores unknown sections, so the plugin logs a warning if one is present. Local UDP services (Query, Simple Voice Chat) cannot be exposed *to* the WireGuard network. `[UDPProxyTunnel]` only forwards local UDP traffic to a remote peer.
+
+Missing or malformed keys and `[TCPServerTunnel]` sections without `ListenPort`/`Target` also halt startup with an explanation, because `wireproxy` would exit immediately.
 
 ### Environment Variable Overrides (Docker / Pterodactyl)
 
@@ -82,7 +82,7 @@ Any of the following environment variables override the corresponding values in 
 | `WG_PRESHARED_KEY` | `[Peer]` `PresharedKey` |
 | `WG_ENDPOINT` | `[Peer]` `Endpoint` |
 | `WG_KEEPALIVE` | `[Peer]` `PersistentKeepalive` |
-| `WG_BIND_ADDRESS` | First tunnel section `BindAddress` |
+| `WG_BIND_ADDRESS` | First tunnel section `BindAddress` (for `[TCPServerTunnel]`, its port becomes `ListenPort`) |
 | `WG_TARGET` | First tunnel section `Target` |
 | `WIREPROXY_BIN` | Optional path to a pre-installed `wireproxy` executable (bypasses bundled extraction) |
 

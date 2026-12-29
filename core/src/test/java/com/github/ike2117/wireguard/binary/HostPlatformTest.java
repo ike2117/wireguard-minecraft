@@ -39,5 +39,6 @@ class HostPlatformTest {
         assertThrows(UnsupportedPlatformException.class, () -> HostPlatform.detect("Linux", "riscv64"));
         assertThrows(UnsupportedPlatformException.class, () -> HostPlatform.detect("Windows 11", "arm64"));
         assertThrows(UnsupportedPlatformException.class, () -> HostPlatform.detect("FreeBSD", "amd64"));
+        assertThrows(UnsupportedPlatformException.class, () -> HostPlatform.detect("Darwin", "x86_64"));
     }
 }

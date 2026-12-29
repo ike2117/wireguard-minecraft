@@ -39,13 +39,13 @@ public final class BukkitWireGuardBootstrap extends JavaPlugin implements WireGu
             cmd.setExecutor(this);
             cmd.setTabCompleter(this);
         }
-        this.support.startFromConfig();
+        this.commandHandler.startAsync();
     }
 
     @Override
     public void onDisable() {
         if (this.support != null) {
-            this.support.stop();
+            this.support.close();
         }
         if (this.commandHandler != null) {
             this.commandHandler.close();

@@ -94,7 +94,7 @@ public enum HostPlatform {
         if (lower.contains("linux")) {
             return "linux";
         }
-        if (lower.contains("win")) {
+        if (lower.startsWith("windows")) {
             return "windows";
         }
         return null;

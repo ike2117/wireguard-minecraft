@@ -1,5 +1,7 @@
 import java.io.File
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 import org.gradle.jvm.tasks.Jar
@@ -21,6 +23,10 @@ allprojects {
     repositories {
         mavenCentral()
         maven("https://maven.fabricmc.net/") { name = "Fabric" }
+        maven("https://libraries.minecraft.net/") {
+            name = "Mojang"
+            content { includeGroup("com.mojang") }
+        }
         maven("https://repo.papermc.io/repository/maven-public/") { name = "PaperMC" }
     }
 }
@@ -73,17 +79,23 @@ fun sha256Hex(file: File): String {
 fun downloadFile(url: String, dest: File) {
     dest.parentFile.mkdirs()
     val conn = URI(url).toURL().openConnection()
+    conn.connectTimeout = 30_000
+    conn.readTimeout = 60_000
     conn.setRequestProperty("User-Agent", "wireguard-minecraft-gradle")
+    // Download beside the target so an interrupted transfer is never mistaken for a cached file.
+    val partial = File(dest.parentFile, "${dest.name}.part")
     conn.getInputStream().use { input ->
-        dest.outputStream().use { output ->
+        partial.outputStream().use { output ->
             input.copyTo(output)
         }
     }
+    Files.move(partial.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
 }
 
 val fetchWireProxyBinaries = tasks.register("fetchWireProxyBinaries") {
     group = "build"
     description = "Downloads official wireproxy v$wireproxyVersion release archives, verifies checksums, and stages /bin/<os>-<arch>/ resources."
+    inputs.property("wireproxyVersion", wireproxyVersion)
     outputs.dir(wireproxyResourcesDir)
 
     doLast {
@@ -219,9 +231,8 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
 
                 if (name.endsWith(".class")) {
                     zip.getInputStream(entry).use { input ->
-                        val header = ByteArray(8)
-                        val read = input.read(header)
-                        require(read == 8) { "Truncated class file in JAR: $name" }
+                        val header = input.readNBytes(8)
+                        require(header.size == 8) { "Truncated class file in JAR: $name" }
                         val majorVersion = ((header[6].toInt() and 0xFF) shl 8) or (header[7].toInt() and 0xFF)
                         val expectedMajor = targetJavaVersion + 44
                         if (majorVersion > expectedMajor) {

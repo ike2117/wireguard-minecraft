@@ -3,14 +3,20 @@ package com.github.ike2117.wireguard.config;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -39,7 +45,9 @@ class WireProxyConfigManagerTest {
         assertTrue(content.contains("[Interface]"));
         assertTrue(content.contains("[Peer]"));
         assertTrue(content.contains("[TCPServerTunnel]"));
-        assertTrue(content.contains("[UDPServerTunnel]"));
+        assertTrue(content.contains("ListenPort = 25565"));
+        assertTrue(content.contains("[UDPProxyTunnel]"));
+        assertFalse(content.contains("ServerTunnel]\nBindAddress"));
         assertTrue(content.contains("25565"));
         assertTrue(content.contains("24454"));
     }
@@ -63,12 +71,12 @@ class WireProxyConfigManagerTest {
             BindAddress = 127.0.0.1:1080
 
             [TCPServerTunnel]
-            BindAddress = 10.77.0.2:25565
+            ListenPort = 25565
             Target = 127.0.0.1:25565
 
-            [UDPServerTunnel]
-            BindAddress = 10.77.0.2:24454
-            Target = 127.0.0.1:24454
+            [UDPProxyTunnel]
+            BindAddress = 127.0.0.1:24454
+            Target = 10.77.0.1:24454
             """.formatted(FAKE_PRIV_KEY, FAKE_PEER_PUB);
 
         Path confFile = tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME);
@@ -116,7 +124,7 @@ class WireProxyConfigManagerTest {
         assertTrue(resolved.contains("Address = 10.99.0.5/32"));
         assertTrue(resolved.contains("MTU = 1380"));
         assertTrue(resolved.contains("PersistentKeepalive = 20"));
-        assertTrue(resolved.contains("BindAddress = 10.99.0.5:25565"));
+        assertTrue(resolved.contains("[TCPServerTunnel]\nListenPort = 25565"));
         assertTrue(resolved.contains("Target = 127.0.0.1:25565"));
         // Custom section untouched
         assertTrue(resolved.contains("[Socks5]"));
@@ -153,5 +161,123 @@ class WireProxyConfigManagerTest {
         assertFalse(result.configured());
         assertTrue(result.unconfiguredReason().contains("Endpoint"));
         assertFalse(result.unconfiguredReason().contains(FAKE_PRIV_KEY));
+    }
+
+    private WireProxyConfigManager.ResolutionResult prepare(String conf, Map<String, String> env) throws Exception {
+        Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), conf, StandardCharsets.UTF_8);
+        return new WireProxyConfigManager(env).prepareConfig(tempDir);
+    }
+
+    private static String device(String privateKey, String publicKey) {
+        return "[Interface]\nPrivateKey = " + privateKey + "\n[Peer]\nPublicKey = " + publicKey + "\n";
+    }
+
+    @Test
+    void acceptsSyntaxThatWireProxyAccepts() throws Exception {
+        String conf = "\uFEFF[Interface] # home\r\nprivatekey: \"" + FAKE_PRIV_KEY + "\" ; inline\r\n"
+            + "[PEER]\r\nPublicKey=" + FAKE_PEER_PUB + "\r\nEndpoint = vpn.myexample.com:51820\r\n";
+        assertTrue(prepare(conf, Map.of()).configured());
+
+        // Overrides must hit the commented header instead of appending a second [Interface].
+        String resolved = Files.readString(
+            prepare(conf, Map.of(WireProxyConfigManager.ENV_MTU, "1300")).effectiveConfigPath());
+        assertEquals(1, resolved.split("(?i)\\[interface]", -1).length - 1);
+        assertTrue(resolved.contains("MTU = 1300"));
+    }
+
+    @Test
+    void haltsOnMalformedKeysInAnyPeerWithoutEchoingThem() throws Exception {
+        String secondPeer = device(FAKE_PRIV_KEY, "REPLACE_WITH_SERVER_PUBLIC_KEY")
+            + "[Peer]\nPublicKey = " + FAKE_PEER_PUB + "\n";
+        assertFalse(prepare(secondPeer, Map.of()).configured());
+
+        WireProxyConfigManager.ResolutionResult result = prepare(device("!" + FAKE_PRIV_KEY, FAKE_PEER_PUB), Map.of());
+        assertFalse(result.configured());
+        assertTrue(result.unconfiguredReason().contains("PrivateKey"));
+        assertFalse(result.unconfiguredReason().contains(FAKE_PRIV_KEY));
+
+        assertFalse(prepare(
+            device(FAKE_PRIV_KEY, FAKE_PEER_PUB) + "PresharedKey = OPTIONAL_PRESHARED_KEY\n", Map.of()).configured());
+    }
+
+    @Test
+    void resolvesEnvironmentReferencesInKeys() throws Exception {
+        String conf = device("$MY_KEY", FAKE_PEER_PUB);
+        assertFalse(prepare(conf, Map.of()).configured());
+        assertTrue(prepare(conf, Map.of("MY_KEY", FAKE_PRIV_KEY)).configured());
+    }
+
+    @Test
+    void validatesKeysInReferencedWgConfigFile() throws Exception {
+        String conf = "WGConfig = wg0.conf\n[TCPServerTunnel]\nListenPort = 25565\nTarget = 127.0.0.1:25565\n";
+        assertTrue(prepare(conf, Map.of()).unconfiguredReason().contains("not readable"));
+        Files.writeString(tempDir.resolve("wg0.conf"), device(FAKE_PRIV_KEY, FAKE_PEER_PUB));
+        assertTrue(prepare(conf, Map.of()).configured());
+        assertTrue(prepare(conf, Map.of(WireProxyConfigManager.ENV_TARGET, "127.0.0.1:25570")).configured());
+        assertTrue(prepare(conf, Map.of(WireProxyConfigManager.ENV_PRIVATE_KEY, FAKE_PRIV_KEY))
+            .unconfiguredReason().contains("WGConfig"));
+    }
+
+    @Test
+    void reportsTunnelSectionsThatWireProxyWouldRejectOrIgnore() throws Exception {
+        String device = device(FAKE_PRIV_KEY, FAKE_PEER_PUB);
+        assertTrue(prepare(device + "[TCPServerTunnel]\nBindAddress = 10.0.0.2:25565\nTarget = 127.0.0.1:25565\n",
+            Map.of()).unconfiguredReason().contains("ListenPort"));
+
+        WireProxyConfigManager.ResolutionResult udp = prepare(
+            device + "[UDPServerTunnel]\nBindAddress = 10.0.0.2:1\nTarget = 127.0.0.1:1\n", Map.of());
+        assertTrue(udp.configured());
+        assertEquals(1, udp.warnings().size());
+    }
+
+    @Test
+    void appliesTunnelOverridesToFirstTunnelOnly() throws Exception {
+        String conf = device(FAKE_PRIV_KEY, FAKE_PEER_PUB) + """
+            [TCPClientTunnel]
+            # BindAddress = commented:1
+            BindAddress = 127.0.0.1:1
+            Target = 10.0.0.1:1
+            [TCPServerTunnel]
+            ListenPort = 2
+            Target = 127.0.0.1:2
+            """;
+        String resolved = Files.readString(prepare(conf, Map.of(
+            WireProxyConfigManager.ENV_BIND_ADDRESS, "127.0.0.1:9", WireProxyConfigManager.ENV_TARGET, "10.0.0.9:9"
+        )).effectiveConfigPath());
+        assertTrue(resolved.endsWith("""
+            [TCPClientTunnel]
+            # BindAddress = commented:1
+            BindAddress = 127.0.0.1:9
+            Target = 10.0.0.9:9
+            [TCPServerTunnel]
+            ListenPort = 2
+            Target = 127.0.0.1:2
+            """), resolved);
+    }
+
+    @Test
+    void rejectsEnvironmentValuesThatCouldInjectConfigLines() {
+        IOException e = assertThrows(IOException.class, () -> prepare(device(FAKE_PRIV_KEY, FAKE_PEER_PUB),
+            Map.of(WireProxyConfigManager.ENV_PRESHARED_KEY, FAKE_PSK + "\n[Socks5]")));
+        assertFalse(e.getMessage().contains(FAKE_PSK));
+        assertThrows(IOException.class, () -> prepare(device(FAKE_PRIV_KEY, FAKE_PEER_PUB),
+            Map.of(WireProxyConfigManager.ENV_BIND_ADDRESS, "10.0.0.2")));
+    }
+
+    @Test
+    void replacesLooseExistingRuntimeFileInsteadOfWritingIntoIt() throws Exception {
+        Path runtime = tempDir.resolve(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME);
+        Files.writeString(runtime, "stale");
+        Assumptions.assumeTrue(Files.getFileStore(tempDir).supportsFileAttributeView("posix"));
+        Files.setPosixFilePermissions(runtime, PosixFilePermissions.fromString("rw-rw-rw-"));
+        // A reader that opened the old, world-readable file must never see the new secrets.
+        try (InputStream preOpened = Files.newInputStream(runtime)) {
+            prepare(device(FAKE_PRIV_KEY, FAKE_PEER_PUB), Map.of(WireProxyConfigManager.ENV_PRESHARED_KEY, FAKE_PSK));
+            assertEquals("stale", new String(preOpened.readAllBytes(), StandardCharsets.UTF_8));
+        }
+        assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(runtime)));
+        try (Stream<Path> files = Files.list(tempDir)) {
+            assertTrue(files.noneMatch(f -> f.toString().endsWith(".tmp")));
+        }
     }
 }

@@ -79,4 +79,19 @@ class BinaryExtractorTest {
         assertTrue(ex.getMessage().contains("/bin/linux-amd64/wireproxy"));
         assertTrue(ex.getMessage().contains("bundleWireProxy"));
     }
+
+    @Test
+    void rejectsBundledBinaryThatDoesNotMatchItsRecordedChecksum() throws Exception {
+        byte[] payload = "payload".getBytes(StandardCharsets.UTF_8);
+        String good = BinaryExtractor.sha256(new ByteArrayInputStream(payload));
+        AtomicReference<String> recorded = new AtomicReference<>("0".repeat(64) + "  wireproxy\n");
+        BinaryExtractor extractor = new BinaryExtractor(path -> new ByteArrayInputStream(
+            path.endsWith(".sha256") ? recorded.get().getBytes(StandardCharsets.UTF_8) : payload));
+
+        assertThrows(IOException.class, () -> extractor.extractIfNeeded(tempDir, HostPlatform.LINUX_AMD64));
+        assertFalse(Files.exists(tempDir.resolve("bin/wireproxy")));
+
+        recorded.set(good + "  wireproxy\n");
+        assertTrue(extractor.extractIfNeeded(tempDir, HostPlatform.LINUX_AMD64).extracted());
+    }
 }

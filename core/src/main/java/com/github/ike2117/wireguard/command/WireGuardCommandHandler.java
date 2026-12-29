@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 
 /**
@@ -49,6 +50,13 @@ public final class WireGuardCommandHandler implements AutoCloseable {
         this.manager = Objects.requireNonNull(manager, "manager");
         this.executor = Objects.requireNonNull(executor, "executor");
         this.ownsExecutor = false;
+    }
+
+    /**
+     * Starts the tunnel on the command executor, so server boot never waits for binary hashing or extraction.
+     */
+    public void startAsync() {
+        executor.execute(manager::start);
     }
 
     /**
@@ -110,16 +118,25 @@ public final class WireGuardCommandHandler implements AutoCloseable {
         return sb.toString();
     }
 
-    private void handleStart(Consumer<String> reply) {
-        WireProxyStatus before = manager.status();
-        if (before.state() == WireProxyState.RUNNING
-            || before.state() == WireProxyState.STARTING
-            || before.state() == WireProxyState.RESTARTING) {
-            reply.accept("WireGuard (wireproxy) is already active: " + formatDetailedStatus(before));
-            return;
+    private void submit(Consumer<String> reply, Runnable operation) {
+        try {
+            executor.execute(operation);
+        } catch (RejectedExecutionException e) {
+            reply.accept("WireGuard is shutting down.");
         }
-        reply.accept("Starting WireGuard (wireproxy)...");
-        executor.execute(() -> {
+    }
+
+    // The current state is inspected on the executor so that it reflects commands queued before this one.
+    private void handleStart(Consumer<String> reply) {
+        submit(reply, () -> {
+            WireProxyStatus before = manager.status();
+            if (before.state() == WireProxyState.RUNNING
+                || before.state() == WireProxyState.STARTING
+                || before.state() == WireProxyState.RESTARTING) {
+                reply.accept("WireGuard (wireproxy) is already active: " + formatDetailedStatus(before));
+                return;
+            }
+            reply.accept("Starting WireGuard (wireproxy)...");
             manager.start();
             WireProxyStatus after = manager.status();
             if (after.state() == WireProxyState.UNCONFIGURED) {
@@ -133,13 +150,12 @@ public final class WireGuardCommandHandler implements AutoCloseable {
     }
 
     private void handleStop(Consumer<String> reply) {
-        WireProxyStatus before = manager.status();
-        if (before.state() == WireProxyState.STOPPED) {
-            reply.accept("WireGuard (wireproxy) is already stopped.");
-            return;
-        }
-        reply.accept("Stopping WireGuard (wireproxy)...");
-        executor.execute(() -> {
+        submit(reply, () -> {
+            if (manager.state() == WireProxyState.STOPPED) {
+                reply.accept("WireGuard (wireproxy) is already stopped.");
+                return;
+            }
+            reply.accept("Stopping WireGuard (wireproxy)...");
             manager.stop();
             reply.accept("WireGuard (wireproxy) stopped cleanly. " + formatDetailedStatus(manager.status()));
         });
@@ -147,7 +163,7 @@ public final class WireGuardCommandHandler implements AutoCloseable {
 
     private void handleRestart(Consumer<String> reply) {
         reply.accept("Restarting WireGuard (wireproxy)...");
-        executor.execute(() -> {
+        submit(reply, () -> {
             manager.reload();
             WireProxyStatus after = manager.status();
             if (after.state() == WireProxyState.UNCONFIGURED) {
@@ -162,7 +178,7 @@ public final class WireGuardCommandHandler implements AutoCloseable {
 
     private void handleReload(Consumer<String> reply) {
         reply.accept("Reloading wireproxy.conf and environment overrides...");
-        executor.execute(() -> {
+        submit(reply, () -> {
             manager.reload();
             WireProxyStatus after = manager.status();
             if (after.state() == WireProxyState.UNCONFIGURED) {

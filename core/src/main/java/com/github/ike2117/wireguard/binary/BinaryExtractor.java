@@ -61,6 +61,7 @@ public final class BinaryExtractor {
             }
             expectedSha256 = sha256(probe);
         }
+        verifyBundledChecksum(resourcePath, expectedSha256);
 
         Path target = configDir.resolve(platform.relativeTargetPath());
         if (Files.isRegularFile(target)) {
@@ -96,6 +97,22 @@ public final class BinaryExtractor {
         } catch (IOException | RuntimeException e) {
             Files.deleteIfExists(tempFile);
             throw e;
+        }
+    }
+
+    /** Rejects a bundled binary that does not match the checksum recorded for it at build time. */
+    private void verifyBundledChecksum(String resourcePath, String actualSha256) throws IOException {
+        try (InputStream in = resourceProvider.open(resourcePath + ".sha256")) {
+            if (in == null) {
+                return;
+            }
+            String recorded = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim().split("\\s+", 2)[0];
+            if (!recorded.equalsIgnoreCase(actualSha256)) {
+                throw new IOException(
+                    "SHA-256 verification failed for bundled " + resourcePath + ": expected " + recorded
+                        + " but found " + actualSha256
+                );
+            }
         }
     }
 

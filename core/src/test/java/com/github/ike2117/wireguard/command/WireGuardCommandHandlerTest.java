@@ -27,7 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class WireGuardCommandHandlerTest {
-    private static final String SECRET_KEY = "c2VjcmV0X3ByaXZhdGVfa2V5X25ldmVyX2xvZ190aGlz";
+    private static final String SECRET_KEY = "c2VjcmV0X3ByaXZhdGVfa2V5X25ldmVyX2xvZ19pdCE=";
     private static final String VALID_CONF = """
         [Interface]
         PrivateKey = %s
@@ -131,13 +131,13 @@ class WireGuardCommandHandlerTest {
         byte[] fakeBinary = """
             #!/bin/sh
             echo "ready"
-            sleep 30
+            exec sleep 30
             """.getBytes(StandardCharsets.UTF_8);
 
         WireGuardPlatform p = platform(tempDir);
         try (WireProxyManager manager = new WireProxyManager(
             p,
-            new BinaryExtractor(r -> new ByteArrayInputStream(fakeBinary)),
+            new BinaryExtractor(r -> r.endsWith(".sha256") ? null : new ByteArrayInputStream(fakeBinary)),
             new WireProxyConfigManager(Map.of()),
             HostPlatform.detect(),
             Map.of(),
@@ -201,6 +201,36 @@ class WireGuardCommandHandlerTest {
             handler.execute(new String[] { "stop" }, replies::add);
             assertTrue(replies.get(0).contains("already stopped"));
         }
+    }
+
+    @Test
+    void stopQueuedBehindPendingStartIsHonouredAndLateCommandsAreRejectedPolitely() throws Exception {
+        WireGuardPlatform p = platform(tempDir);
+        WireProxyManager manager = new WireProxyManager(
+            p,
+            new BinaryExtractor(r -> null),
+            new WireProxyConfigManager(Map.of()),
+            HostPlatform.LINUX_AMD64,
+            Map.of(),
+            List.of(Duration.ofMillis(50)),
+            Duration.ofSeconds(10),
+            Duration.ofSeconds(1)
+        );
+        List<Runnable> queue = new ArrayList<>();
+        WireGuardCommandHandler handler = new WireGuardCommandHandler(p, manager, queue::add);
+        List<String> replies = new ArrayList<>();
+        handler.execute(new String[] { "start" }, replies::add);
+        handler.execute(new String[] { "stop" }, replies::add);
+        queue.forEach(Runnable::run);
+        assertEquals(WireProxyState.STOPPED, manager.state());
+        assertTrue(replies.stream().anyMatch(m -> m.contains("stopped cleanly")), replies.toString());
+
+        WireGuardCommandHandler closedHandler = new WireGuardCommandHandler(p, manager);
+        closedHandler.close();
+        replies.clear();
+        closedHandler.execute(new String[] { "reload" }, replies::add);
+        assertTrue(replies.get(replies.size() - 1).contains("shutting down"));
+        manager.close();
     }
 
     private static void waitUntil(BooleanSupplier condition, long timeoutMillis) throws InterruptedException {
