@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "wireguard_minecraft",
+  "version": "0.1.0-SNAPSHOT",
+  "name": "WireGuard Minecraft",
+  "description": "Userspace WireGuard client for Minecraft servers.",
+  "authors": [
+    "ike2117"
+  ],
+  "environment": "server",
+  "entrypoints": {
+    "server": [
+      "com.github.ike2117.wireguard.fabric.FabricWireGuardBootstrap"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "java": ">=21"
+  }
+}

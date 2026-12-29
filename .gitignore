@@ -1,0 +1,41 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Java
+*.class
+*.log
+hs_err_pid*
+replay_pid*
+
+# IDEs
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+.project
+.classpath
+.settings/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Minecraft dev / run directories
+run/
+runs/
+crash-reports/
+logs/
+world/
+
+# Local WireGuard configs and private keys (never commit secrets)
+*.conf
+*.key
+*.psk
+wireguard.properties
+wireguard.toml
+wireguard.json
+.env
+.env.*
