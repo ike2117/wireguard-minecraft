@@ -10,7 +10,6 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
@@ -199,18 +198,16 @@ public final class WireProxyConfigManager {
         Path wgFile;
         try {
             wgFile = resolveConfinedWgConfig(configDir, wgConfig);
-        } catch (FileSystemException e) {
-            // Thrown by the JDK with the path as its message.
+        } catch (IOException | SecurityException e) {
+            // JDK exceptions carry the path in their message.
             throw new ConfigIssueException("WGConfig file could not be resolved");
-        } catch (IOException e) {
-            throw new ConfigIssueException(e.getMessage());
         } catch (InvalidPathException e) {
             throw new ConfigIssueException("WGConfig is not a valid file path");
         }
         String content;
         try {
             content = readConfig(wgFile);
-        } catch (IOException e) {
+        } catch (IOException | SecurityException e) {
             throw new ConfigIssueException("WGConfig file could not be read as UTF-8 text");
         }
         List<Section> device = StrictIniParser.parse(content, "WGConfig file");
@@ -233,15 +230,16 @@ public final class WireProxyConfigManager {
         return new ResolutionResult(false, configFile, null, false, createdDefault, reason, List.of(), Set.of());
     }
 
-    private static Path resolveConfinedWgConfig(Path configDir, String wgConfigValue) throws IOException {
+    private static Path resolveConfinedWgConfig(Path configDir, String wgConfigValue)
+        throws IOException, ConfigIssueException {
         Path rawPath = Path.of(wgConfigValue);
         if (rawPath.isAbsolute()) {
-            throw new IOException("WGConfig must be a relative path inside the config directory");
+            throw new ConfigIssueException("WGConfig must be a relative path inside the config directory");
         }
         Path baseReal = configDir.toRealPath();
         Path candidate = configDir.resolve(rawPath).normalize();
         if (!candidate.toAbsolutePath().normalize().startsWith(configDir.toAbsolutePath().normalize())) {
-            throw new IOException("WGConfig path escapes the config directory");
+            throw new ConfigIssueException("WGConfig path escapes the config directory");
         }
 
         // Reject symlinks on every path component under configDir.
@@ -250,19 +248,19 @@ public final class WireProxyConfigManager {
         for (Path part : relative) {
             walk = walk.resolve(part);
             if (Files.isSymbolicLink(walk)) {
-                throw new IOException("WGConfig must not traverse or target a symbolic link");
+                throw new ConfigIssueException("WGConfig must not traverse or target a symbolic link");
             }
         }
 
         if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("WGConfig file does not exist or is not accessible");
+            throw new ConfigIssueException("WGConfig file does not exist or is not accessible");
         }
         if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(candidate)) {
-            throw new IOException("WGConfig file is not a readable regular file");
+            throw new ConfigIssueException("WGConfig file is not a readable regular file");
         }
         Path candidateReal = candidate.toRealPath();
         if (!candidateReal.startsWith(baseReal)) {
-            throw new IOException("WGConfig path escapes the config directory");
+            throw new ConfigIssueException("WGConfig path escapes the config directory");
         }
         return candidate;
     }
