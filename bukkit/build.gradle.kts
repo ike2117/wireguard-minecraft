@@ -1,4 +1,6 @@
+val paperApiVersion = project.property("paper_api_version").toString()
+
 dependencies {
     api(project(":core"))
-    // TODO: Add compileOnly paper-api / spigot-api and configure shadowJar for shading :core.
+    compileOnly("io.papermc.paper:paper-api:$paperApiVersion")
 }

@@ -1,17 +1,36 @@
 package com.github.ike2117.wireguard.neoforge;
 
+import com.github.ike2117.wireguard.platform.WireGuardBootstrapSupport;
 import com.github.ike2117.wireguard.platform.WireGuardLogger;
 import com.github.ike2117.wireguard.platform.WireGuardPlatform;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import net.neoforged.fml.common.Mod;
 
 /**
- * NeoForge mod bootstrap placeholder.
- * Annotate with @Mod and hook server lifecycle events once ModDevGradle is configured.
+ * NeoForge mod entrypoint (MC 1.20.2–1.21+).
+ * Uses reflection for FMLPaths and EventBus hooks so a single Java 17 bytecode build
+ * survives across NeoForge versions with zero NMS dependencies.
  */
+@Mod("wireguard_minecraft")
 public final class NeoForgeWireGuardBootstrap implements WireGuardPlatform {
     private static final Logger LOGGER = Logger.getLogger("wireguard-minecraft-neoforge");
+
+    private final WireGuardBootstrapSupport support = new WireGuardBootstrapSupport(this);
+
+    public NeoForgeWireGuardBootstrap() {
+        if (!registerNeoForgeServerEvents()) {
+            support.startFromConfig();
+        }
+    }
+
+    public WireGuardBootstrapSupport support() {
+        return support;
+    }
 
     @Override
     public String platformName() {
@@ -20,7 +39,15 @@ public final class NeoForgeWireGuardBootstrap implements WireGuardPlatform {
 
     @Override
     public Path configDirectory() {
-        return Path.of("config", "wireguard-minecraft");
+        try {
+            Class<?> fmlPaths = Class.forName("net.neoforged.fml.loading.FMLPaths");
+            Object configDirEnum = fmlPaths.getField("CONFIGDIR").get(null);
+            Method getMethod = configDirEnum.getClass().getMethod("get");
+            Path base = (Path) getMethod.invoke(configDirEnum);
+            return base.resolve("wireguard-minecraft");
+        } catch (Throwable ignored) {
+            return Path.of("config", "wireguard-minecraft");
+        }
     }
 
     @Override
@@ -41,5 +68,28 @@ public final class NeoForgeWireGuardBootstrap implements WireGuardPlatform {
                 LOGGER.log(Level.SEVERE, message, throwable);
             }
         };
+    }
+
+    private boolean registerNeoForgeServerEvents() {
+        try {
+            Class<?> neoForge = Class.forName("net.neoforged.neoforge.common.NeoForge");
+            Field busField = neoForge.getField("EVENT_BUS");
+            Object eventBus = busField.get(null);
+
+            Class<?> startingClass = Class.forName("net.neoforged.neoforge.event.server.ServerStartingEvent");
+            Class<?> stoppingClass = Class.forName("net.neoforged.neoforge.event.server.ServerStoppingEvent");
+
+            registerTypedListener(eventBus, startingClass, event -> support.startFromConfig());
+            registerTypedListener(eventBus, stoppingClass, event -> support.stop());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void registerTypedListener(Object eventBus, Class<?> eventClass, Consumer<Object> handler)
+        throws Exception {
+        Method addListener = eventBus.getClass().getMethod("addListener", Class.class, Consumer.class);
+        addListener.invoke(eventBus, eventClass, handler);
     }
 }

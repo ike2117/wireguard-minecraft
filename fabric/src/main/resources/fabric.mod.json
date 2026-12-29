@@ -3,7 +3,7 @@
   "id": "wireguard_minecraft",
   "version": "0.1.0-SNAPSHOT",
   "name": "WireGuard Minecraft",
-  "description": "Userspace WireGuard client for Minecraft servers.",
+  "description": "Cross-platform userspace WireGuard client for Minecraft servers.",
   "authors": [
     "ike2117"
   ],
@@ -14,7 +14,7 @@
     ]
   },
   "depends": {
-    "fabricloader": ">=0.16.0",
-    "java": ">=21"
+    "fabricloader": ">=0.14.0",
+    "java": ">=17"
   }
 }
