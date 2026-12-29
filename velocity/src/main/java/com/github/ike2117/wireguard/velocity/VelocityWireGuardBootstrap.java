@@ -101,6 +101,8 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
                 this.logger.warn("CommandManager is unavailable; skipping /wireguard command registration.");
                 return;
             }
+            // Best effort: Velocity has no atomic register-if-absent, so another plugin can still
+            // register an alias between these checks and register() below.
             boolean wireguardTaken = commandManager.hasCommand("wireguard");
             boolean wgTaken = commandManager.hasCommand("wg");
             if (wireguardTaken) {
@@ -123,7 +125,7 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
                 builder = commandManager.metaBuilder("wg");
             }
             CommandMeta meta = builder.plugin(this).build();
-            // Recorded first so shutdown also cleans up a registration that failed part-way.
+            // Recorded first so shutdown can also clean up a registration that failed part-way.
             this.registeredCommandMeta = meta;
             commandManager.register(meta, new VelocityWireGuardCommand(this.commandHandler, this.logger));
         } catch (Throwable t) {
@@ -131,6 +133,13 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
         }
     }
 
+    /**
+     * Unregisters only the aliases whose published metadata is still our own instance.
+     *
+     * <p>{@code unregister(CommandMeta)} is avoided because Velocity matches metadata by equality of
+     * aliases and hints, which another plugin's replacement command can satisfy. Aliases without
+     * published metadata (registration failed part-way) have no provable owner and are left alone.
+     */
     private void unregisterCommand() {
         if (this.registeredCommandMeta == null || this.proxyServer == null) {
             this.registeredCommandMeta = null;
@@ -140,8 +149,13 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
         this.registeredCommandMeta = null;
         try {
             CommandManager commandManager = this.proxyServer.getCommandManager();
-            if (commandManager != null) {
-                commandManager.unregister(meta);
+            if (commandManager == null) {
+                return;
+            }
+            for (String alias : meta.getAliases()) {
+                if (commandManager.getCommandMeta(alias) == meta) {
+                    commandManager.unregister(alias);
+                }
             }
         } catch (Throwable t) {
             this.logger.warn("Failed to unregister /wireguard command on shutdown: " + t.getClass().getSimpleName());

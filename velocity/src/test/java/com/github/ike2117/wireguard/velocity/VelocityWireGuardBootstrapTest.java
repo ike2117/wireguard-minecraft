@@ -3,7 +3,9 @@ package com.github.ike2117.wireguard.velocity;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.github.ike2117.wireguard.WireProxyState;
@@ -37,12 +39,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -50,6 +55,15 @@ class VelocityWireGuardBootstrapTest {
 
     @TempDir
     Path tempDir;
+
+    /** Managers under test read System.getenv(); abort rather than launch a real tunnel (Gradle strips these). */
+    @BeforeAll
+    static void requireIsolatedEnvironment() {
+        assertTrue(
+            System.getenv().keySet().stream().noneMatch(k -> k.startsWith("WG_") || k.equals("WIREPROXY_BIN")),
+            "Unset WG_* and WIREPROXY_BIN before running these tests"
+        );
+    }
 
     @Test
     void descriptorMatchesVelocitySpecAndAnnotations() throws Exception {
@@ -128,7 +142,7 @@ class VelocityWireGuardBootstrapTest {
     }
 
     @Test
-    void lifecycleRegistersCommandOnInitAndUnregistersMetaOnShutdown() {
+    void lifecycleRegistersCommandOnInitAndUnregistersOnShutdown() {
         FakeCommandManager cm = new FakeCommandManager();
         ProxyServer proxyServer = createProxyServerProxy(cm.proxy());
 
@@ -148,11 +162,11 @@ class VelocityWireGuardBootstrapTest {
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
         assertEquals(WireProxyState.STOPPED, support.manager().state());
         assertEquals(List.of("wireguard", "wg"), cm.unregisteredAliases);
-        assertEquals(1, cm.unregisterMetaCalls);
+        assertEquals(Set.of(), cm.commandNodes);
 
         // Idempotent second shutdown does not double-unregister.
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
-        assertEquals(1, cm.unregisterMetaCalls);
+        assertEquals(List.of("wireguard", "wg"), cm.unregisteredAliases);
     }
 
     @Test
@@ -185,7 +199,7 @@ class VelocityWireGuardBootstrapTest {
     @Test
     void commandRegistrationSkipsExistingAliasesWithoutClobbering() {
         FakeCommandManager cm = new FakeCommandManager();
-        cm.existingCommands.add("wg");
+        cm.registerForeign("wg");
         ProxyServer proxyServer = createProxyServerProxy(cm.proxy());
 
         VelocityWireGuardBootstrap platformStub = new VelocityWireGuardBootstrap(proxyServer, null, tempDir);
@@ -201,8 +215,8 @@ class VelocityWireGuardBootstrapTest {
         assertFalse(cm.unregisteredAliases.contains("wg"));
 
         FakeCommandManager cmBothTaken = new FakeCommandManager();
-        cmBothTaken.existingCommands.add("wireguard");
-        cmBothTaken.existingCommands.add("wg");
+        cmBothTaken.registerForeign("wireguard");
+        cmBothTaken.registerForeign("wg");
         VelocityWireGuardBootstrap skipped = new VelocityWireGuardBootstrap(
             createProxyServerProxy(cmBothTaken.proxy()), null, tempDir
         );
@@ -214,7 +228,7 @@ class VelocityWireGuardBootstrapTest {
     @Test
     void commandRegistrationFallsBackToWgWhenOnlyPrimaryIsTaken() {
         FakeCommandManager cm = new FakeCommandManager();
-        cm.existingCommands.add("wireguard");
+        cm.registerForeign("wireguard");
         VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(
             createProxyServerProxy(cm.proxy()), null, tempDir
         );
@@ -224,25 +238,72 @@ class VelocityWireGuardBootstrapTest {
 
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
         assertEquals(List.of("wg"), cm.unregisteredAliases);
-        assertEquals(Set.of("wireguard"), cm.existingCommands, "The other plugin's command must survive");
+        assertEquals(Set.of("wireguard"), cm.commandNodes, "The other plugin's command must survive");
     }
 
     @Test
-    void failedCommandRegistrationIsNonFatalAndStillCleanedUpOnShutdown() {
+    void registrationFailureBeforeAnyNodeIsNonFatalAndLeavesNothingBehind() {
         FakeCommandManager cm = new FakeCommandManager();
-        cm.failAfterRegister = true;
+        initializeAndShutdownWithFailure(cm, RegisterFailure.BEFORE_NODES, Set.of());
+
+        assertEquals(List.of(), cm.unregisteredAliases);
+        assertEquals(Set.of(), cm.commandNodes);
+    }
+
+    @Test
+    void registrationFailureAfterFirstAliasLeavesUnownedNodeAlone() {
+        FakeCommandManager cm = new FakeCommandManager();
+        initializeAndShutdownWithFailure(cm, RegisterFailure.AFTER_FIRST_NODE, Set.of("wireguard"));
+
+        // Cleanup is best-effort: without published metadata, ownership of the node cannot be proven.
+        assertEquals(List.of(), cm.unregisteredAliases);
+        assertEquals(Set.of("wireguard"), cm.commandNodes);
+    }
+
+    @Test
+    void registrationFailureAfterMetadataPublicationIsCleanedUpOnShutdown() {
+        FakeCommandManager cm = new FakeCommandManager();
+        initializeAndShutdownWithFailure(cm, RegisterFailure.AFTER_METADATA, Set.of("wireguard", "wg"));
+
+        assertEquals(List.of("wireguard", "wg"), cm.unregisteredAliases);
+        assertEquals(Set.of(), cm.commandNodes);
+        assertEquals(Map.of(), cm.commandMetas);
+    }
+
+    private void initializeAndShutdownWithFailure(
+            FakeCommandManager cm, RegisterFailure failure, Set<String> nodesAfterInit) {
+        cm.failure = failure;
         VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(
             createProxyServerProxy(cm.proxy()), null, tempDir
         );
-
         bootstrap.onProxyInitialize(new ProxyInitializeEvent());
+        assertEquals(1, cm.registerCalls);
         assertNotNull(bootstrap.commandHandler());
-        assertEquals(Set.of("wireguard", "wg"), cm.existingCommands);
+        assertEquals(nodesAfterInit, cm.commandNodes);
 
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
         assertEquals(WireProxyState.STOPPED, bootstrap.support().manager().state());
-        assertEquals(1, cm.unregisterMetaCalls);
-        assertEquals(Set.of(), cm.existingCommands);
+    }
+
+    @Test
+    void shutdownPreservesReplacementCommandWithEqualMetadata() {
+        FakeCommandManager cm = new FakeCommandManager();
+        VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(
+            createProxyServerProxy(cm.proxy()), null, tempDir
+        );
+        bootstrap.onProxyInitialize(new ProxyInitializeEvent());
+
+        // Another plugin takes over /wg with metadata Velocity considers equal to ours.
+        CommandMeta ours = cm.commandMetas.get("wg");
+        CommandMeta replacement = FakeCommandManager.createMeta(List.of("wireguard", "wg"));
+        assertEquals(ours, replacement);
+        assertNotSame(ours, replacement);
+        cm.commandMetas.put("wg", replacement);
+
+        bootstrap.onProxyShutdown(new ProxyShutdownEvent());
+        assertEquals(List.of("wireguard"), cm.unregisteredAliases);
+        assertEquals(Set.of("wg"), cm.commandNodes, "The replacement command must survive");
+        assertSame(replacement, cm.commandMetas.get("wg"));
     }
 
     @Test
@@ -343,6 +404,11 @@ class VelocityWireGuardBootstrapTest {
             adminReplies.clear();
             command.execute(invocation(adminSource, "invalid"));
             assertEquals(List.of(WireGuardCommandHandler.USAGE), adminReplies);
+
+            // Usage names the alias that was actually invoked
+            adminReplies.clear();
+            command.execute(invocationAs("wg", adminSource, "invalid"));
+            assertEquals(List.of("Usage: /wg <start|stop|restart|status|reload>"), adminReplies);
         } finally {
             support.close();
         }
@@ -395,6 +461,10 @@ class VelocityWireGuardBootstrapTest {
     }
 
     private static SimpleCommand.Invocation invocation(CommandSource source, String... args) {
+        return invocationAs("wireguard", source, args);
+    }
+
+    private static SimpleCommand.Invocation invocationAs(String alias, CommandSource source, String... args) {
         return new SimpleCommand.Invocation() {
             @Override
             public CommandSource source() {
@@ -408,7 +478,7 @@ class VelocityWireGuardBootstrapTest {
 
             @Override
             public String alias() {
-                return "wireguard";
+                return alias;
             }
         };
     }
@@ -464,86 +534,118 @@ class VelocityWireGuardBootstrapTest {
         );
     }
 
+    private enum RegisterFailure {
+        NONE,
+        BEFORE_NODES,
+        AFTER_FIRST_NODE,
+        AFTER_METADATA
+    }
+
+    /**
+     * Mirrors Velocity's command manager: {@code register} adds every command node first and publishes
+     * metadata afterwards, {@code hasCommand} looks at nodes, and {@code unregister(CommandMeta)} matches
+     * published metadata by equality.
+     */
     private static final class FakeCommandManager {
-        final Set<String> existingCommands = new HashSet<>();
+        final Set<String> commandNodes = new HashSet<>();
+        final Map<String, CommandMeta> commandMetas = new HashMap<>();
         final List<String> registeredAliases = new ArrayList<>();
         final List<String> unregisteredAliases = new ArrayList<>();
         Command registeredCommand;
         int registerCalls;
-        int unregisterMetaCalls;
-        boolean failAfterRegister;
+        RegisterFailure failure = RegisterFailure.NONE;
+
+        void registerForeign(String alias) {
+            commandNodes.add(alias);
+            commandMetas.put(alias, createMeta(List.of(alias)));
+        }
 
         CommandManager proxy() {
             return (CommandManager) Proxy.newProxyInstance(
                 VelocityWireGuardBootstrapTest.class.getClassLoader(),
                 new Class<?>[] {CommandManager.class},
-                (proxy, method, args) -> switch (method.getName()) {
-                    case "hasCommand" -> args != null && args.length == 1
-                        && existingCommands.contains(((String) args[0]).toLowerCase());
-                    case "metaBuilder" -> {
-                        List<String> aliases = new ArrayList<>();
-                        if (args != null && args.length > 0 && args[0] instanceof String primary) {
-                            aliases.add(primary);
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "hasCommand" -> {
+                            return commandNodes.contains((String) args[0]);
                         }
-                        yield createMetaBuilder(aliases);
-                    }
-                    case "register" -> {
-                        if (args != null && args.length == 2
-                                && args[0] instanceof CommandMeta meta
-                                && args[1] instanceof Command cmd) {
-                            registerCalls++;
-                            registeredCommand = cmd;
-                            registeredAliases.addAll(meta.getAliases());
-                            for (String a : meta.getAliases()) {
-                                existingCommands.add(a.toLowerCase());
-                            }
-                            if (failAfterRegister) {
-                                throw new IllegalStateException("registration failed");
-                            }
+                        case "getCommandMeta" -> {
+                            return commandMetas.get((String) args[0]);
                         }
-                        yield null;
-                    }
-                    case "unregister" -> {
-                        if (args != null && args.length == 1) {
+                        case "metaBuilder" -> {
+                            return createMetaBuilder((String) args[0]);
+                        }
+                        case "register" -> register((CommandMeta) args[0], (Command) args[1]);
+                        case "unregister" -> {
                             if (args[0] instanceof CommandMeta meta) {
-                                unregisterMetaCalls++;
-                                unregisteredAliases.addAll(meta.getAliases());
-                                for (String a : meta.getAliases()) {
-                                    existingCommands.remove(a.toLowerCase());
+                                for (String alias : meta.getAliases()) {
+                                    if (meta.equals(commandMetas.get(alias))) {
+                                        unregister(alias);
+                                    }
                                 }
-                            } else if (args[0] instanceof String alias) {
-                                unregisteredAliases.add(alias);
-                                existingCommands.remove(alias.toLowerCase());
+                            } else {
+                                unregister((String) args[0]);
                             }
                         }
-                        yield null;
+                        default -> throw new UnsupportedOperationException(method.toString());
                     }
+                    return null;
+                }
+            );
+        }
+
+        private void register(CommandMeta meta, Command command) {
+            registerCalls++;
+            failIf(RegisterFailure.BEFORE_NODES);
+            for (String alias : meta.getAliases()) {
+                commandNodes.add(alias);
+                failIf(RegisterFailure.AFTER_FIRST_NODE);
+            }
+            for (String alias : meta.getAliases()) {
+                commandMetas.put(alias, meta);
+            }
+            failIf(RegisterFailure.AFTER_METADATA);
+            registeredCommand = command;
+            registeredAliases.addAll(meta.getAliases());
+        }
+
+        private void unregister(String alias) {
+            unregisteredAliases.add(alias);
+            commandNodes.remove(alias);
+            commandMetas.remove(alias);
+        }
+
+        private void failIf(RegisterFailure point) {
+            if (failure == point) {
+                throw new IllegalStateException("registration failed");
+            }
+        }
+
+        static CommandMeta createMeta(List<String> aliases) {
+            return (CommandMeta) Proxy.newProxyInstance(
+                VelocityWireGuardBootstrapTest.class.getClassLoader(),
+                new Class<?>[] {CommandMeta.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAliases" -> aliases;
+                    case "equals" -> args[0] instanceof CommandMeta other && aliases.equals(other.getAliases());
+                    case "hashCode" -> aliases.hashCode();
+                    case "toString" -> "FakeMeta" + aliases;
                     default -> null;
                 }
             );
         }
 
-        private static CommandMeta.Builder createMetaBuilder(List<String> aliases) {
-            CommandMeta meta = (CommandMeta) Proxy.newProxyInstance(
-                VelocityWireGuardBootstrapTest.class.getClassLoader(),
-                new Class<?>[] {CommandMeta.class},
-                (proxy, method, args) -> switch (method.getName()) {
-                    case "getAliases" -> List.copyOf(aliases);
-                    default -> null;
-                }
-            );
+        private static CommandMeta.Builder createMetaBuilder(String primaryAlias) {
+            List<String> aliases = new ArrayList<>(List.of(primaryAlias));
             return (CommandMeta.Builder) Proxy.newProxyInstance(
                 VelocityWireGuardBootstrapTest.class.getClassLoader(),
                 new Class<?>[] {CommandMeta.Builder.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "aliases" -> {
-                        if (args != null && args.length > 0 && args[0] instanceof String[] arr) {
-                            aliases.addAll(Arrays.asList(arr));
-                        }
+                        aliases.addAll(Arrays.asList((String[]) args[0]));
                         yield proxy;
                     }
-                    case "plugin" -> proxy;
-                    case "build" -> meta;
+                    case "build" -> createMeta(List.copyOf(aliases));
                     default -> proxy;
                 }
             );

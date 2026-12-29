@@ -44,7 +44,18 @@ final class VelocityWireGuardCommand implements SimpleCommand {
             deliverReplySafely(source, "WireGuard plugin is not initialized.");
             return;
         }
-        this.commandHandler.execute(invocation.arguments(), message -> deliverReplySafely(source, message));
+        String alias = invocation.alias();
+        this.commandHandler.execute(
+            invocation.arguments(),
+            message -> deliverReplySafely(source, usageForAlias(message, alias))
+        );
+    }
+
+    /** Only {@code /wg} may be registered, so usage must name the command that was actually invoked. */
+    private static String usageForAlias(String message, String alias) {
+        return WireGuardCommandHandler.USAGE.equals(message) && alias != null && !alias.isBlank()
+            ? message.replace("/wireguard", "/" + alias)
+            : message;
     }
 
     @Override
