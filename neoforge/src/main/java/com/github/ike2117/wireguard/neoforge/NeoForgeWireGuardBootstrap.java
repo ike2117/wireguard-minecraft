@@ -26,12 +26,17 @@ public final class NeoForgeWireGuardBootstrap implements WireGuardPlatform {
     private final WireGuardCommandHandler commandHandler = new WireGuardCommandHandler(this, support);
 
     public NeoForgeWireGuardBootstrap() {
-        if (PublicReflection.isPhysicalClient("net.neoforged.fml.loading.FMLEnvironment")) {
-            return; // Server-side only: never tunnel a client's integrated server.
+        if (!PublicReflection.isDedicatedServer("net.neoforged.fml.loading.FMLEnvironment")) {
+            logger().warn(
+                "WireGuard Minecraft disabled on NeoForge: physical dedicated server environment not confirmed."
+            );
+            return;
         }
         if (!registerNeoForgeServerEvents()) {
-            // Fallback if the event API differs; the JVM shutdown hook handles cleanup.
-            commandHandler.startAsync();
+            logger().warn(
+                "WireGuard Minecraft disabled on NeoForge: server lifecycle hooks could not be registered; "
+                    + "refusing to launch wireproxy from mod constructor."
+            );
         }
     }
 

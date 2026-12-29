@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -77,7 +78,8 @@ class BinaryExtractorTest {
             () -> extractor.extractIfNeeded(tempDir, HostPlatform.LINUX_AMD64)
         );
         assertTrue(ex.getMessage().contains("/bin/linux-amd64/wireproxy"));
-        assertTrue(ex.getMessage().contains("bundleWireProxy"));
+        assertTrue(ex.getMessage().contains("-PbundleWireProxy=true"));
+        assertFalse(ex.getMessage().contains("fetchWireProxyBinaries"));
     }
 
     @Test
@@ -93,5 +95,39 @@ class BinaryExtractorTest {
 
         recorded.set(good + "  wireproxy\n");
         assertTrue(extractor.extractIfNeeded(tempDir, HostPlatform.LINUX_AMD64).extracted());
+    }
+
+    @Test
+    void rejectsSymlinksForBinDirBinaryAndSidecar() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX symlinks");
+        byte[] payload = "#!/bin/sh\necho ok\n".getBytes(StandardCharsets.UTF_8);
+        BinaryExtractor extractor = new BinaryExtractor(
+            path -> path.endsWith(".sha256") ? null : new ByteArrayInputStream(payload)
+        );
+
+        Path outside = tempDir.resolve("outside");
+        Files.createDirectories(outside);
+        Path outsideFile = outside.resolve("target");
+        Files.writeString(outsideFile, "untouched");
+
+        // 1. Symlinked bin directory
+        Path dirCase = tempDir.resolve("case-dir");
+        Files.createDirectories(dirCase);
+        Files.createSymbolicLink(dirCase.resolve("bin"), outside);
+        assertThrows(IOException.class, () -> extractor.extractIfNeeded(dirCase, HostPlatform.LINUX_AMD64));
+
+        // 2. Symlinked wireproxy binary
+        Path binCase = tempDir.resolve("case-bin");
+        Files.createDirectories(binCase.resolve("bin"));
+        Files.createSymbolicLink(binCase.resolve("bin/wireproxy"), outsideFile);
+        assertThrows(IOException.class, () -> extractor.extractIfNeeded(binCase, HostPlatform.LINUX_AMD64));
+        assertEquals("untouched", Files.readString(outsideFile));
+
+        // 3. Symlinked .sha256 sidecar
+        Path sidecarCase = tempDir.resolve("case-sidecar");
+        Files.createDirectories(sidecarCase.resolve("bin"));
+        Files.createSymbolicLink(sidecarCase.resolve("bin/wireproxy.sha256"), outsideFile);
+        assertThrows(IOException.class, () -> extractor.extractIfNeeded(sidecarCase, HostPlatform.LINUX_AMD64));
+        assertEquals("untouched", Files.readString(outsideFile));
     }
 }

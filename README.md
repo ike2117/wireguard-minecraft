@@ -1,18 +1,22 @@
 # WireGuard Minecraft
 
-A cross-platform **userspace WireGuard (`wireproxy`) wrapper** for Minecraft servers, designed for **meshing servers across different sites**, **exposing TCP services** (Minecraft, RCON), or **connecting to a remote proxy** without requiring root privileges, kernel modules, or OS-level TUN interfaces.
+A cross-platform **client-only userspace WireGuard (`wireproxy`) wrapper** for Minecraft servers, designed for **outbound connections to a WireGuard mesh or remote proxy** without requiring root privileges, kernel modules, or OS-level TUN interfaces.
 
-> **Status:** `wireproxy` subprocess wrapper, SHA-256 binary extraction, config/env resolution, watchdog, OP/console commands, and single universal polyglot JAR implemented (`0.1.0-SNAPSHOT`). Private repository.
+> **Strict Client-Only Policy:** This plugin/mod does **not** accept inbound external TCP/UDP tunnel connections. All inbound/server/proxy sections (`[TCPServerTunnel]`, `[UDPServerTunnel]`, `[Socks5]`, `[http]`, `[SNI]`), unknown sections, fixed `[Interface] ListenPort` values, and non-loopback `BindAddress` values are rejected.
+>
+> **Network-layer note:** WireGuard itself uses an ephemeral local UDP socket to communicate with the configured `[Peer] Endpoint`. If your deployment requires blocking unsolicited inbound UDP packets at the network layer, enforce that via your host or container firewall.
 
 ## Architecture
 
-Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireGuard Minecraft** manages the battle-tested Go [`wireproxy`](https://github.com/windtf/wireproxy) binary (`wireguard-go` + gVisor userspace netstack) as a supervised child process:
+Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireGuard Minecraft** manages the Go [`wireproxy`](https://github.com/windtf/wireproxy) binary (`wireguard-go` + gVisor userspace netstack) as a supervised child process:
 
 - **Zero privileged operations:** Never invokes `wg-quick`, `ip`, `iptables`, or `/dev/net/tun`. Works inside Pterodactyl, Docker, Kubernetes, and shared Minecraft hosts.
 - **Single universal polyglot JAR:** `build/libs/wireguard-minecraft-0.1.0-SNAPSHOT-universal.jar` targets **Java 17 bytecode** (`options.release = 17`, compatible with Java 17/21/25 and MC **1.17–1.21+**) with zero NMS and zero runtime library dependencies.
-- **SHA-256 binary extraction:** Detects `linux-amd64`, `linux-arm64`, and `windows-amd64`, extracts `/bin/<os>-<arch>/wireproxy` (`.exe` on Windows) into `<configDir>/bin/`, applies POSIX executable permissions, and only re-extracts if missing or when the bundled SHA-256 checksum changes.
-- **Daemon watchdog & log piping:** Pipes stdout and stderr asynchronously on daemon threads prefixed with `[WireProxy]`, automatically restarts unexpected exits with exponential backoff (`3s`, `6s`, `15s`, resetting after 60s of stable uptime), and cleanly tears down (`destroy()` → 3s grace period → `destroyForcibly()`) on server shutdown or JVM exit.
-- **Folia-safe:** All subprocess I/O, watchdog monitoring, and admin control commands execute off Minecraft's main/region threads.
+- **SHA-256 binary extraction & symlink hygiene:** Detects `linux-amd64`, `linux-arm64`, and `windows-amd64`, rejects symbolic links for `<configDir>/bin`, the extracted binary, and the `.sha256` sidecar, verifies SHA-256 against the embedded checksum before extraction and before every watchdog restart, and applies POSIX executable permissions.
+- **Immutable `0600` runtime config snapshot:** Every validated session writes a private (`0600` POSIX) `.wireproxy-runtime.conf` snapshot (with any in-directory `WGConfig` inlined) and re-verifies its SHA-256 before every watchdog launch, so runtime edits to `wireproxy.conf` cannot bypass client-only validation.
+- **Daemon watchdog, hardened log redaction & confirmed teardown:** Pipes stdout and stderr asynchronously on daemon threads prefixed with `[WireProxy]`, redacts known configured keys, sensitive key assignments, and raw `go-ini` parse-error echoes on a best-effort basis, restarts unexpected exits with exponential backoff (`3s`, `6s`, `15s`, resetting after 60s of stable uptime), and confirms child exit after `destroy()` → 3s grace → `destroyForcibly()` (refusing to report `STOPPED` or spawn overlapping children if termination fails).
+- **Threading & Folia compatibility:** Subprocess I/O, binary extraction, watchdog restarts, and lifecycle commands execute off Minecraft's main/region threads. On Paper/Folia, player command replies are dispatched back onto Folia's entity scheduler (or Bukkit's main scheduler on classic Bukkit/Spigot); on Fabric/Forge/NeoForge, Brigadier replies dispatch back to the server executor when resolvable, with logger fallback.
+- **Linux Landlock smoke test (`wireproxy v1.1.3`):** Verified on Linux kernel `6.12.122+deb13-amd64` with the `landlock` LSM active — both credentials-only configs and loopback `[TCPClientTunnel]` (`127.0.0.1`) / `[UDPProxyTunnel]` (`127.0.0.1`) bound and listened cleanly with zero Landlock errors. Note that `wireproxy` applies Linux Landlock sandboxing when supported; if a stricter container seccomp/Landlock policy blocks `ListenTCP` on another host, check `[WireProxy]` logs.
 
 ## Supported Platforms & Versions
 
@@ -29,11 +33,17 @@ Platform descriptors coexisting in the universal JAR:
 - `META-INF/neoforge.mods.toml` (`loaderVersion = [1,)`)
 - `plugin.yml` (`api-version: '1.17'`, `folia-supported: true`)
 
+On Forge and NeoForge, physical-side detection fails closed: the mod stays disabled if `FMLEnvironment` does not explicitly confirm `DEDICATED_SERVER` or if lifecycle hooks cannot be registered.
+
 ## Configuration (`wireproxy.conf`)
 
-On first boot, a default `wireproxy.conf` is generated in the platform config directory. If placeholder keys or example endpoints are detected, the plugin logs a clear warning and **halts tunnel startup gracefully without crashing the server**.
+On first boot, a client-only default `wireproxy.conf` is generated in the platform config directory. If placeholder keys, missing/example endpoints, disallowed sections, or non-loopback binds are detected, the wrapper logs a clear warning and **halts tunnel startup gracefully without crashing the server**.
 
-All valid `wireproxy` sections and directives (`[TCPServerTunnel]`, `[TCPClientTunnel]`, `[UDPProxyTunnel]`, `[Socks5]`, `[http]`, `WGConfig`, etc.) are passed through raw untouched:
+Allowed sections: `[Interface]`, `[Peer]`, `[TCPClientTunnel]`, and `[UDPProxyTunnel]`.
+- `[Interface] ListenPort` is rejected (client-only uses an ephemeral UDP port); `MTU` (if set) must be `576–65535`.
+- `[Peer] Endpoint` is required (`host:port` or `[ipv6]:port`); `PersistentKeepalive` (if set) must be `0–65535`.
+- `[TCPClientTunnel]` and `[UDPProxyTunnel]` require a **numeric loopback** `BindAddress` (`127.0.0.0/8` or `[::1]`, port `1–65535`) and a **numeric** `Target` (`IPv4:port` or `[IPv6]:port`).
+- Optional top-level `WGConfig` must be a non-symlink relative path strictly inside `<configDir>` containing only `[Interface]` and `[Peer]` sections; its contents are validated and inlined into the private runtime snapshot.
 
 ```ini
 [Interface]
@@ -48,61 +58,50 @@ Endpoint = wg.example.com:51820
 AllowedIPs = 10.66.66.0/24
 PersistentKeepalive = 25
 
-# Expose the local Minecraft server (127.0.0.1:25565) on port 25565 of this WireGuard address:
-[TCPServerTunnel]
-ListenPort = 25565
-Target = 127.0.0.1:25565
+# Optional: Outbound TCP client tunnel (numeric loopback bind only -> remote WireGuard peer)
+# [TCPClientTunnel]
+# BindAddress = 127.0.0.1:25566
+# Target = 10.66.66.1:25565
 
-# Optional: RCON (TCP 25575)
-# [TCPServerTunnel]
-# ListenPort = 25575
-# Target = 127.0.0.1:25575
-
-# Optional: Outbound UDP tunnel to a remote mesh peer
+# Optional: Outbound UDP proxy tunnel (numeric loopback bind only -> remote WireGuard peer)
 # [UDPProxyTunnel]
 # BindAddress = 127.0.0.1:24454
 # Target = 10.66.66.1:24454
 # InactivityTimeout = 60
 ```
 
-> **UDP limitation:** `wireproxy` 1.1.3 has no `[UDPServerTunnel]`; it silently ignores unknown sections, so the plugin logs a warning if one is present. Local UDP services (Query, Simple Voice Chat) cannot be exposed *to* the WireGuard network. `[UDPProxyTunnel]` only forwards local UDP traffic to a remote peer.
-
-Missing or malformed keys and `[TCPServerTunnel]` sections without `ListenPort`/`Target` also halt startup with an explanation, because `wireproxy` would exit immediately.
-
 ### Environment Variable Overrides (Docker / Pterodactyl)
 
-Any of the following environment variables override the corresponding values in `wireproxy.conf`. When overrides are active, a temporary `.wireproxy-runtime.conf` is written with restrictive `0600` (`rw-------`) POSIX permissions and deleted on shutdown. Secrets are never logged.
+Any of the following environment variables override the corresponding values in `wireproxy.conf`. Every validated run writes a temporary `.wireproxy-runtime.conf` with restrictive `0600` (`rw-------`) POSIX permissions and removes it on clean shutdown. Configured keys and sensitive key assignments are redacted on a best-effort basis before child output reaches logs.
 
 | Environment Variable | Target Section / Option |
 | --- | --- |
 | `WG_PRIVATE_KEY` | `[Interface]` `PrivateKey` |
 | `WG_ADDRESS` | `[Interface]` `Address` |
-| `WG_MTU` | `[Interface]` `MTU` |
+| `WG_MTU` | `[Interface]` `MTU` (`576–65535`) |
 | `WG_PEER_PUBLIC_KEY` | `[Peer]` `PublicKey` |
 | `WG_PRESHARED_KEY` | `[Peer]` `PresharedKey` |
 | `WG_ENDPOINT` | `[Peer]` `Endpoint` |
-| `WG_KEEPALIVE` | `[Peer]` `PersistentKeepalive` |
-| `WG_BIND_ADDRESS` | First tunnel section `BindAddress` (for `[TCPServerTunnel]`, its port becomes `ListenPort`) |
-| `WG_TARGET` | First tunnel section `Target` |
-| `WIREPROXY_BIN` | Optional path to a pre-installed `wireproxy` executable (bypasses bundled extraction) |
+| `WG_KEEPALIVE` | `[Peer]` `PersistentKeepalive` (`0–65535`) |
+| `WG_BIND_ADDRESS` | First existing client tunnel `BindAddress` (or creates a validated loopback `[TCPClientTunnel]` when paired with `WG_TARGET`); must be numeric loopback (`127.0.0.0/8` or `[::1]`) |
+| `WG_TARGET` | First existing client tunnel `Target` (numeric `IP:port`) |
+| `WIREPROXY_BIN` | Optional path to a pre-installed executable `wireproxy` binary (checked for regular file & POSIX executable bit before launch) |
 
 ## Admin & Console Commands
 
-Available to **server console** and **OPs** (`wireguard.admin` on Bukkit/Spigot/Paper/Folia, OP level `>= 2` via reflective Brigadier on Fabric with Fabric API, Forge, and NeoForge):
+Available to **server console** and **OPs** (`wireguard.admin` on Bukkit/Spigot/Paper/Folia; OP level `>= 2` / MC 1.21.11+ `COMMANDS_GAMEMASTER` via reflective Brigadier on Fabric with Fabric API, Forge, and NeoForge). On Brigadier platforms, existing `/wireguard` or `/wg` commands owned by other mods/plugins (such as WorldGuard) are skipped rather than merged, and OP authorization is rechecked inside every execution callback.
 
-- `/wireguard status` (alias `/wg status`) — live state, PID, uptime, restart count, binary/config path, and last exit code/detail (never prints private keys).
-- `/wireguard start` — start `wireproxy` if stopped/unconfigured (gracefully validates placeholders).
+- `/wireguard status` (alias `/wg status`) — live state (`RUNNING` explicitly indicates the `wireproxy` process is running, not a verified WireGuard handshake), PID, uptime, restart count, binary/config path, and last exit code/detail (never prints keys).
+- `/wireguard start` — start `wireproxy` if stopped/unconfigured (gracefully validates config).
 - `/wireguard stop` — cleanly stop `wireproxy` without triggering watchdog auto-restart.
 - `/wireguard restart` — cleanly stop and restart `wireproxy`.
-- `/wireguard reload` — re-read `wireproxy.conf` + environment overrides, re-check placeholders, and restart or halt gracefully.
-
-All lifecycle subcommands execute asynchronously off the server/region thread.
+- `/wireguard reload` — re-read `wireproxy.conf` + environment overrides, re-validate client-only rules, and restart or halt gracefully.
 
 ## Project Structure
 
 ```text
 wireguard-minecraft/
-├── core/        # Binary extraction, config/env manager, subprocess watchdog, shared command handler
+├── core/        # Binary extraction, client-only config/env manager, subprocess watchdog, shared command handler
 ├── fabric/      # Fabric & Quilt DedicatedServerModInitializer adapter
 ├── forge/       # Forge @Mod reflection-safe adapter (MC 1.18.2–1.21+)
 ├── neoforge/    # NeoForge @Mod reflection-safe adapter (MC 1.20.2–1.21+)
@@ -123,7 +122,7 @@ Produces `build/libs/wireguard-minecraft-0.1.0-SNAPSHOT-universal.jar` without d
 # Optionally pin a specific wireproxy release tag:
 ./gradlew build -PbundleWireProxy=true -PwireproxyVersion=1.1.3
 ```
-The `fetchWireProxyBinaries` task downloads official `wireproxy` release archives (`linux-amd64`, `linux-arm64`, `windows-amd64`) from `windtf/wireproxy`, verifies archive SHA-256 checksums against `checksums.txt`, stages `/bin/<os>-<arch>/wireproxy(.exe)` into the universal JAR, and `:verifyUniversalJar` verifies every descriptor, bundled binary, and Java 17 classfile version (`<= 61`).
+The `fetchWireProxyBinaries` task downloads official `wireproxy` release archives (`linux-amd64`, `linux-arm64`, `windows-amd64`) from `windtf/wireproxy`, verifies archive SHA-256 checksums against `checksums.txt`, stages `/bin/<os>-<arch>/wireproxy(.exe)` + `.sha256` sidecars into the universal JAR, and `:verifyUniversalJar` verifies every descriptor, every bundled binary's SHA-256 against its packaged sidecar, zero stub leakage, and Java 17 classfile version (`<= 61`).
 
 ## Security Note
 

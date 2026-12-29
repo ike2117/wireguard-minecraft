@@ -11,8 +11,9 @@ import java.util.function.Supplier;
  * Zero-NMS reflective Brigadier command registrar for Fabric, Forge, and NeoForge.
  *
  * <p>Registers {@code /wireguard <start|stop|restart|status|reload>} and alias {@code /wg}
- * gated to console or OP level {@code >= 2}. Fails closed if permission inspection methods
- * cannot be resolved on an unrecognized Minecraft version.
+ * gated to console or OP level {@code >= 2}. Skips any command name already registered by another
+ * mod/plugin (never merging into a weaker node), and rechecks OP/console authorization inside every
+ * execution callback in addition to the root {@code requires(...)} predicate.
  */
 public final class ReflectiveBrigadierRegistrar {
     private static final int REQUIRED_OP_LEVEL = 2;
@@ -20,9 +21,10 @@ public final class ReflectiveBrigadierRegistrar {
     private ReflectiveBrigadierRegistrar() {}
 
     /**
-     * Reflectively registers {@code /wireguard} and {@code /wg} onto a Brigadier {@code CommandDispatcher}.
+     * Reflectively registers {@code /wireguard} and {@code /wg} onto a Brigadier {@code CommandDispatcher},
+     * skipping any root literal that already exists on the dispatcher.
      *
-     * @return {@code true} if registration succeeded; {@code false} if Brigadier was unavailable.
+     * @return {@code true} if at least one root command was registered; {@code false} otherwise.
      */
     public static boolean register(Object dispatcher, WireGuardCommandHandler handler, WireGuardLogger logger) {
         if (dispatcher == null) {
@@ -40,21 +42,35 @@ public final class ReflectiveBrigadierRegistrar {
             Method executesMethod = argBuilderClass.getMethod("executes", commandClass);
             Method registerMethod = dispatcher.getClass().getMethod("register", literalBuilderClass);
 
-            Predicate<Object> opOrConsoleCheck = source -> hasOperatorPermission(source);
+            Object rootNode = dispatcher.getClass().getMethod("getRoot").invoke(dispatcher);
+            Method getChildMethod = rootNode.getClass().getMethod("getChild", String.class);
 
+            Predicate<Object> opOrConsoleCheck = ReflectiveBrigadierRegistrar::hasOperatorPermission;
+
+            int registered = 0;
             for (String rootName : new String[] { "wireguard", "wg" }) {
+                if (getChildMethod.invoke(rootNode, rootName) != null) {
+                    logger.warn(
+                        "Skipping Brigadier command '/" + rootName
+                            + "' because another mod/plugin already registered it."
+                    );
+                    continue;
+                }
+
                 Object root = literalMethod.invoke(null, rootName);
                 requiresMethod.invoke(root, opOrConsoleCheck);
                 executesMethod.invoke(root, createCommandProxy(commandClass, handler, "status", logger));
 
                 for (String sub : WireGuardCommandHandler.SUBCOMMANDS) {
                     Object child = literalMethod.invoke(null, sub);
+                    requiresMethod.invoke(child, opOrConsoleCheck);
                     executesMethod.invoke(child, createCommandProxy(commandClass, handler, sub, logger));
                     thenMethod.invoke(root, child);
                 }
                 registerMethod.invoke(dispatcher, root);
+                registered++;
             }
-            return true;
+            return registered > 0;
         } catch (Throwable t) {
             logger.warn("Could not register Brigadier /wireguard commands reflectively: " + PublicReflection.describe(t));
             return false;
@@ -71,7 +87,11 @@ public final class ReflectiveBrigadierRegistrar {
             if ("run".equals(method.getName()) && args != null && args.length == 1) {
                 Object context = args[0];
                 Object source = context.getClass().getMethod("getSource").invoke(context);
-                Consumer<String> reply = message -> sendFeedback(source, message, logger);
+                if (!hasOperatorPermission(source)) {
+                    sendFeedbackSafe(source, "You do not have permission to manage WireGuard.", logger);
+                    return 0;
+                }
+                Consumer<String> reply = message -> sendFeedbackSafe(source, message, logger);
                 handler.execute(new String[] { subcommand }, reply);
                 return 1;
             }
@@ -135,7 +155,42 @@ public final class ReflectiveBrigadierRegistrar {
         return false;
     }
 
-    private static void sendFeedback(Object source, String message, WireGuardLogger logger) {
+    private static void sendFeedbackSafe(Object source, String message, WireGuardLogger logger) {
+        Runnable deliver = () -> {
+            try {
+                sendFeedbackDirect(source, message, logger);
+            } catch (Throwable t) {
+                logger.info(message);
+            }
+        };
+        if (source != null && tryDispatchOnServerExecutor(source, deliver)) {
+            return;
+        }
+        deliver.run();
+    }
+
+    /**
+     * When running from an async command worker thread, schedules feedback back onto Minecraft's
+     * server executor if {@code source.getServer().execute(Runnable)} is resolvable.
+     */
+    private static boolean tryDispatchOnServerExecutor(Object source, Runnable task) {
+        for (String getter : new String[] { "getServer", "m_81377_", "method_9211" }) {
+            try {
+                Method m = source.getClass().getMethod(getter);
+                Object server = m.invoke(source);
+                if (server != null) {
+                    Method execute = PublicReflection.findMethod(server.getClass(), "execute", Runnable.class);
+                    execute.invoke(server, task);
+                    return true;
+                }
+            } catch (Throwable ignored) {
+                // Try next mapping or fall back to direct delivery.
+            }
+        }
+        return false;
+    }
+
+    private static void sendFeedbackDirect(Object source, String message, WireGuardLogger logger) {
         if (source == null) {
             logger.info(message);
             return;

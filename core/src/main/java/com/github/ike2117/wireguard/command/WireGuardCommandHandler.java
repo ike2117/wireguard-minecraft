@@ -18,8 +18,9 @@ import java.util.function.Consumer;
  * Platform-agnostic admin command handler shared across Bukkit/Spigot/Paper/Folia, Fabric, Forge, and NeoForge.
  *
  * <p>Supports {@code start}, {@code stop}, {@code restart}, {@code status}, and {@code reload}.
- * All blocking lifecycle operations run asynchronously on a daemon executor so Minecraft main/region threads
- * are never blocked (Folia-safe). Never outputs private keys or secrets.
+ * All blocking lifecycle operations run asynchronously on a daemon executor, and reply callbacks are
+ * isolated with {@code try/catch} so a failing sender never aborts lifecycle execution. Never outputs
+ * private keys or secrets.
  */
 public final class WireGuardCommandHandler implements AutoCloseable {
     public static final List<String> SUBCOMMANDS = List.of("start", "stop", "restart", "status", "reload");
@@ -56,7 +57,11 @@ public final class WireGuardCommandHandler implements AutoCloseable {
      * Starts the tunnel on the command executor, so server boot never waits for binary hashing or extraction.
      */
     public void startAsync() {
-        executor.execute(manager::start);
+        try {
+            executor.execute(manager::start);
+        } catch (RejectedExecutionException ignored) {
+            // Shutting down before startup task ran.
+        }
     }
 
     /**
@@ -69,12 +74,12 @@ public final class WireGuardCommandHandler implements AutoCloseable {
             : args[0].trim().toLowerCase(Locale.ROOT);
 
         switch (sub) {
-            case "status" -> reply.accept(formatDetailedStatus(manager.status()));
+            case "status" -> safeReply(reply, formatDetailedStatus(manager.status()));
             case "start" -> handleStart(reply);
             case "stop" -> handleStop(reply);
             case "restart" -> handleRestart(reply);
             case "reload" -> handleReload(reply);
-            default -> reply.accept(USAGE);
+            default -> safeReply(reply, USAGE);
         }
     }
 
@@ -98,6 +103,9 @@ public final class WireGuardCommandHandler implements AutoCloseable {
         StringBuilder sb = new StringBuilder();
         sb.append("WireGuard [").append(platform.platformName()).append("] ")
             .append("state=").append(s.state());
+        if (s.state() == WireProxyState.RUNNING) {
+            sb.append(" (wireproxy process running; handshake not verified)");
+        }
         if (s.pid() > 0) {
             sb.append(", pid=").append(s.pid())
                 .append(", uptime=").append(s.uptimeSeconds()).append('s');
@@ -118,11 +126,19 @@ public final class WireGuardCommandHandler implements AutoCloseable {
         return sb.toString();
     }
 
+    private void safeReply(Consumer<String> reply, String message) {
+        try {
+            reply.accept(message);
+        } catch (Throwable t) {
+            platform.logger().warn("Failed to deliver command reply (" + message + "): " + t);
+        }
+    }
+
     private void submit(Consumer<String> reply, Runnable operation) {
         try {
             executor.execute(operation);
         } catch (RejectedExecutionException e) {
-            reply.accept("WireGuard is shutting down.");
+            safeReply(reply, "WireGuard is shutting down.");
         }
     }
 
@@ -133,18 +149,18 @@ public final class WireGuardCommandHandler implements AutoCloseable {
             if (before.state() == WireProxyState.RUNNING
                 || before.state() == WireProxyState.STARTING
                 || before.state() == WireProxyState.RESTARTING) {
-                reply.accept("WireGuard (wireproxy) is already active: " + formatDetailedStatus(before));
+                safeReply(reply, "WireGuard (wireproxy) is already active: " + formatDetailedStatus(before));
                 return;
             }
-            reply.accept("Starting WireGuard (wireproxy)...");
+            safeReply(reply, "Starting WireGuard (wireproxy)...");
             manager.start();
             WireProxyStatus after = manager.status();
             if (after.state() == WireProxyState.UNCONFIGURED) {
-                reply.accept("WireGuard not started (configuration incomplete): " + after.detailMessage());
+                safeReply(reply, "WireGuard not started (configuration incomplete): " + after.detailMessage());
             } else if (after.state() == WireProxyState.FAILED) {
-                reply.accept("WireGuard failed to start: " + after.detailMessage());
+                safeReply(reply, "WireGuard failed to start: " + after.detailMessage());
             } else {
-                reply.accept("WireGuard start initiated: " + formatDetailedStatus(after));
+                safeReply(reply, "WireGuard start initiated: " + formatDetailedStatus(after));
             }
         });
     }
@@ -152,43 +168,49 @@ public final class WireGuardCommandHandler implements AutoCloseable {
     private void handleStop(Consumer<String> reply) {
         submit(reply, () -> {
             if (manager.state() == WireProxyState.STOPPED) {
-                reply.accept("WireGuard (wireproxy) is already stopped.");
+                safeReply(reply, "WireGuard (wireproxy) is already stopped.");
                 return;
             }
-            reply.accept("Stopping WireGuard (wireproxy)...");
+            safeReply(reply, "Stopping WireGuard (wireproxy)...");
             manager.stop();
-            reply.accept("WireGuard (wireproxy) stopped cleanly. " + formatDetailedStatus(manager.status()));
+            WireProxyStatus after = manager.status();
+            if (after.state() == WireProxyState.FAILED) {
+                safeReply(reply, "WireGuard stop failed: " + formatDetailedStatus(after));
+            } else {
+                safeReply(reply, "WireGuard (wireproxy) stopped cleanly. " + formatDetailedStatus(after));
+            }
         });
     }
 
     private void handleRestart(Consumer<String> reply) {
-        reply.accept("Restarting WireGuard (wireproxy)...");
+        safeReply(reply, "Restarting WireGuard (wireproxy)...");
         submit(reply, () -> {
             manager.reload();
             WireProxyStatus after = manager.status();
             if (after.state() == WireProxyState.UNCONFIGURED) {
-                reply.accept("WireGuard stopped; not restarted (configuration incomplete): " + after.detailMessage());
+                safeReply(reply, "WireGuard stopped; not restarted (configuration incomplete): " + after.detailMessage());
             } else if (after.state() == WireProxyState.FAILED) {
-                reply.accept("WireGuard restart failed: " + after.detailMessage());
+                safeReply(reply, "WireGuard restart failed: " + after.detailMessage());
             } else {
-                reply.accept("WireGuard restarted: " + formatDetailedStatus(after));
+                safeReply(reply, "WireGuard restarted: " + formatDetailedStatus(after));
             }
         });
     }
 
     private void handleReload(Consumer<String> reply) {
-        reply.accept("Reloading wireproxy.conf and environment overrides...");
+        safeReply(reply, "Reloading wireproxy.conf and environment overrides...");
         submit(reply, () -> {
             manager.reload();
             WireProxyStatus after = manager.status();
             if (after.state() == WireProxyState.UNCONFIGURED) {
-                reply.accept(
+                safeReply(
+                    reply,
                     "WireGuard reloaded and halted gracefully (configuration incomplete): " + after.detailMessage()
                 );
             } else if (after.state() == WireProxyState.FAILED) {
-                reply.accept("WireGuard reload failed: " + after.detailMessage());
+                safeReply(reply, "WireGuard reload failed: " + after.detailMessage());
             } else {
-                reply.accept("WireGuard reloaded: " + formatDetailedStatus(after));
+                safeReply(reply, "WireGuard reloaded: " + formatDetailedStatus(after));
             }
         });
     }

@@ -45,18 +45,24 @@ class PublicReflectionTest {
 
     public enum Dist { CLIENT, DEDICATED_SERVER }
 
-    public static final class FieldEnvironment {
+    public static final class ClientFieldEnvironment {
         public static final Dist dist = Dist.CLIENT;
     }
 
-    public static final class MethodEnvironment {
+    public static final class ClientMethodEnvironment {
         public static Dist getDist() {
             return Dist.CLIENT;
         }
     }
 
-    public static final class ServerEnvironment {
+    public static final class ServerFieldEnvironment {
         public static final Dist dist = Dist.DEDICATED_SERVER;
+    }
+
+    public static final class ServerMethodEnvironment {
+        public static Dist getDist() {
+            return Dist.DEDICATED_SERVER;
+        }
     }
 
     @Test
@@ -87,11 +93,12 @@ class PublicReflectionTest {
     }
 
     @Test
-    void detectsPhysicalClient() {
-        assertTrue(PublicReflection.isPhysicalClient(FieldEnvironment.class.getName()));
-        assertTrue(PublicReflection.isPhysicalClient(MethodEnvironment.class.getName()));
-        assertFalse(PublicReflection.isPhysicalClient(ServerEnvironment.class.getName()));
-        assertFalse(PublicReflection.isPhysicalClient("does.not.Exist"));
+    void detectsDedicatedServerAndFailsClosedOnClientOrUnknownEnvironment() {
+        assertTrue(PublicReflection.isDedicatedServer(ServerFieldEnvironment.class.getName()));
+        assertTrue(PublicReflection.isDedicatedServer(ServerMethodEnvironment.class.getName()));
+        assertFalse(PublicReflection.isDedicatedServer(ClientFieldEnvironment.class.getName()));
+        assertFalse(PublicReflection.isDedicatedServer(ClientMethodEnvironment.class.getName()));
+        assertFalse(PublicReflection.isDedicatedServer("does.not.Exist"));
     }
 
     @Test

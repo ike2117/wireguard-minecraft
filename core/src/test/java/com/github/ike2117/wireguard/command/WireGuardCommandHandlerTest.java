@@ -123,7 +123,7 @@ class WireGuardCommandHandlerTest {
     }
 
     @Test
-    void fullCommandLifecycleStartStatusRestartReloadStop() throws Exception {
+    void fullCommandLifecycleStartStatusRestartReloadStopAndThrowingReplyIsolation() throws Exception {
         Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
         Path confFile = tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME);
         Files.writeString(confFile, VALID_CONF, StandardCharsets.UTF_8);
@@ -147,19 +147,21 @@ class WireGuardCommandHandlerTest {
         )) {
             WireGuardCommandHandler handler = new WireGuardCommandHandler(p, manager, Runnable::run);
 
-            // start
-            List<String> replies = new ArrayList<>();
-            handler.execute(new String[] { "start" }, replies::add);
+            // Throwing reply callback must never abort lifecycle operations
+            handler.execute(new String[] { "start" }, msg -> {
+                throw new RuntimeException("disconnected player");
+            });
             waitUntil(() -> manager.state() == WireProxyState.RUNNING, 3000);
             long firstPid = manager.status().pid();
             assertTrue(firstPid > 0);
 
-            // status must include state, pid, binary, config, and NEVER leak secret key
-            replies.clear();
+            // status must include state=RUNNING with process-only note, pid, binary, config, and NEVER leak secret key
+            List<String> replies = new ArrayList<>();
             handler.execute(new String[] { "status" }, replies::add);
             assertEquals(1, replies.size());
             String statusLine = replies.get(0);
             assertTrue(statusLine.contains("state=RUNNING"));
+            assertTrue(statusLine.contains("handshake not verified"));
             assertTrue(statusLine.contains("pid=" + firstPid));
             assertTrue(statusLine.contains("binary="));
             assertTrue(statusLine.contains("config="));
@@ -185,16 +187,16 @@ class WireGuardCommandHandlerTest {
             assertEquals(WireProxyState.UNCONFIGURED, manager.state());
             assertTrue(replies.stream().anyMatch(m -> m.contains("halted gracefully")));
 
-            // Restore valid config, reload back to RUNNING, then stop cleanly
+            // Restore valid config, reload back to RUNNING, then stop cleanly even if reply throws
             Files.writeString(confFile, VALID_CONF, StandardCharsets.UTF_8);
             replies.clear();
             handler.execute(new String[] { "reload" }, replies::add);
             waitUntil(() -> manager.state() == WireProxyState.RUNNING, 3000);
 
-            replies.clear();
-            handler.execute(new String[] { "stop" }, replies::add);
+            handler.execute(new String[] { "stop" }, msg -> {
+                throw new RuntimeException("disconnected player");
+            });
             assertEquals(WireProxyState.STOPPED, manager.state());
-            assertTrue(replies.stream().anyMatch(m -> m.contains("stopped cleanly")));
 
             // Duplicate stop reports already stopped
             replies.clear();

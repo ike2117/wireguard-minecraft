@@ -1,6 +1,7 @@
 package com.github.ike2117.wireguard.platform;
 
 import com.github.ike2117.wireguard.WireProxyManager;
+import com.github.ike2117.wireguard.WireProxyState;
 import com.github.ike2117.wireguard.WireProxyStatus;
 import java.util.Objects;
 
@@ -46,6 +47,9 @@ public final class WireGuardBootstrapSupport {
         WireProxyStatus s = manager.status();
         StringBuilder sb = new StringBuilder();
         sb.append("WireGuard[").append(platform.platformName()).append("]: state=").append(s.state());
+        if (s.state() == WireProxyState.RUNNING) {
+            sb.append(" (wireproxy process running; handshake not verified)");
+        }
         if (s.pid() > 0) {
             sb.append(", pid=").append(s.pid()).append(", uptime=").append(s.uptimeSeconds()).append('s');
         }

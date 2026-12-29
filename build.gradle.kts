@@ -207,14 +207,16 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
             "com/github/ike2117/wireguard/neoforge/NeoForgeWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/bukkit/BukkitWireGuardBootstrap.class",
         )
+        val bundledBinaries = listOf(
+            "bin/linux-amd64/wireproxy",
+            "bin/linux-arm64/wireproxy",
+            "bin/windows-amd64/wireproxy.exe",
+        )
         if (bundleWireProxy) {
-            requiredEntries.addAll(
-                listOf(
-                    "bin/linux-amd64/wireproxy",
-                    "bin/linux-arm64/wireproxy",
-                    "bin/windows-amd64/wireproxy.exe",
-                )
-            )
+            for (bin in bundledBinaries) {
+                requiredEntries.add(bin)
+                requiredEntries.add("$bin.sha256")
+            }
         }
 
         val found = mutableSetOf<String>()
@@ -240,6 +242,32 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
                                 "Class $name has bytecode major version $majorVersion (expected <= $expectedMajor for Java $targetJavaVersion)"
                             )
                         }
+                    }
+                }
+            }
+
+            if (bundleWireProxy) {
+                for (bin in bundledBinaries) {
+                    val binEntry = zip.getEntry(bin)
+                        ?: throw GradleException("Missing bundled binary in universal JAR: $bin")
+                    val shaEntry = zip.getEntry("$bin.sha256")
+                        ?: throw GradleException("Missing bundled binary checksum sidecar in universal JAR: $bin.sha256")
+                    val recordedSha = zip.getInputStream(shaEntry).bufferedReader().use { it.readText() }
+                        .trim().split(Regex("\\s+"), limit = 2)[0].lowercase()
+                    val actualSha = zip.getInputStream(binEntry).use { input ->
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        val buf = ByteArray(8192)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n == -1) break
+                            digest.update(buf, 0, n)
+                        }
+                        digest.digest().joinToString("") { "%02x".format(it) }
+                    }
+                    if (actualSha != recordedSha) {
+                        throw GradleException(
+                            "Bundled binary $bin SHA-256 mismatch inside universal JAR: expected $recordedSha, got $actualSha"
+                        )
                     }
                 }
             }

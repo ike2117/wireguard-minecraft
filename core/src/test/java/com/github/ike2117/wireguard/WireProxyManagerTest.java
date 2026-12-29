@@ -14,28 +14,35 @@ import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class WireProxyManagerTest {
+    private static final String PRIV_KEY = "cGxhaW50ZXh0X2Zha2VfcHJpdmF0ZV9rZXlfMzJiISE=";
+    private static final String PEER_PUB = "cGxhaW50ZXh0X2Zha2VfcHVibGljX2tleV8zMmJhISE=";
+    private static final String PSK_KEY = "cGxhaW50ZXh0X2Zha2VfcHNrX2tleV8zMmJ5dGVzISE=";
+
     private static final String VALID_CONF = """
         [Interface]
-        PrivateKey = cGxhaW50ZXh0X2Zha2VfcHJpdmF0ZV9rZXlfMzJiISE=
+        PrivateKey = %s
         Address = 10.66.66.2/32
 
         [Peer]
-        PublicKey = cGxhaW50ZXh0X2Zha2VfcHVibGljX2tleV8zMmJhISE=
+        PublicKey = %s
+        PresharedKey = %s
         Endpoint = 198.51.100.1:51820
         AllowedIPs = 10.66.66.0/24
-        """;
+        """.formatted(PRIV_KEY, PEER_PUB, PSK_KEY);
 
     @TempDir
     Path tempDir;
@@ -127,7 +134,8 @@ class WireProxyManagerTest {
             manager.start();
             waitUntil(() -> manager.state() == WireProxyState.RUNNING, 3000);
             waitUntil(
-                () -> logger.infos.stream().anyMatch(l -> l.startsWith("[WireProxy] booting with args: -c "))
+                () -> logger.infos.stream().anyMatch(l -> l.startsWith("[WireProxy] booting with args: -c ")
+                    && l.contains(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME))
                     && logger.warns.contains("[WireProxy] stderr-notice"),
                 3000
             );
@@ -138,6 +146,7 @@ class WireProxyManagerTest {
 
             manager.stop();
             assertEquals(WireProxyState.STOPPED, manager.state());
+            assertFalse(Files.exists(tempDir.resolve(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME)));
             // Ensure stop does not trigger watchdog restart
             Thread.sleep(150);
             assertEquals(WireProxyState.STOPPED, manager.state());
@@ -146,7 +155,7 @@ class WireProxyManagerTest {
     }
 
     @Test
-    void watchdogRestartsUnexpectedExitWithBackoff() throws Exception {
+    void watchdogRestartsUnexpectedExitAndReverifiesBinaryAndSnapshot() throws Exception {
         Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
         Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), VALID_CONF, StandardCharsets.UTF_8);
 
@@ -171,6 +180,20 @@ class WireProxyManagerTest {
             waitUntil(() -> manager.status().restartCount() >= 2, 4000);
             assertEquals(42, manager.status().lastExitCode());
             assertTrue(logger.warns.stream().anyMatch(w -> w.contains("exited unexpectedly (exitCode=42)")));
+
+            // Editing wireproxy.conf while running must not affect the running session's snapshot
+            Files.writeString(
+                tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME),
+                "[TCPServerTunnel]\nListenPort = 25565\nTarget = 127.0.0.1:25565\n"
+            );
+
+            // Tampering with the runtime snapshot causes watchdog pre-launch verification to fail cleanly
+            Files.writeString(
+                tempDir.resolve(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME),
+                "[TCPServerTunnel]\nListenPort = 25565\nTarget = 127.0.0.1:25565\n"
+            );
+            waitUntil(() -> manager.state() == WireProxyState.FAILED, 3000);
+            assertTrue(manager.status().detailMessage().contains("modified unexpectedly"));
 
             manager.stop();
             assertEquals(WireProxyState.STOPPED, manager.state());
@@ -212,6 +235,61 @@ class WireProxyManagerTest {
         }
     }
 
+    @Test
+    void failedTerminationReportsFailedAndPreventsOverlappingLaunch() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), VALID_CONF, StandardCharsets.UTF_8);
+
+        byte[] stubbornScript = """
+            #!/bin/sh
+            trap '' TERM
+            echo "still-alive"
+            while true; do sleep 1; done
+            """.getBytes(StandardCharsets.UTF_8);
+
+        RecordingLogger logger = new RecordingLogger();
+        AtomicReference<Process> captured = new AtomicReference<>();
+        WireProxyManager manager = new WireProxyManager(
+            platform(tempDir, logger),
+            new BinaryExtractor(p -> p.endsWith(".sha256") ? null : new ByteArrayInputStream(stubbornScript)),
+            new WireProxyConfigManager(Map.of()),
+            HostPlatform.detect(),
+            Map.of(),
+            List.of(Duration.ofMillis(50)),
+            Duration.ofSeconds(60),
+            Duration.ofMillis(150),
+            proc -> {
+                captured.set(proc);
+                return false; // Simulate child refusing to terminate even after destroyForcibly()
+            }
+        );
+
+        try {
+            manager.start();
+            waitUntil(() -> logger.infos.contains("[WireProxy] still-alive"), 3000);
+            long livePid = manager.status().pid();
+            assertTrue(livePid > 0);
+
+            manager.stop();
+            assertEquals(WireProxyState.FAILED, manager.state());
+            assertEquals(livePid, manager.status().pid());
+            assertTrue(manager.status().detailMessage().contains("remained alive"));
+
+            // Subsequent start/reload must refuse to launch an overlapping child while old child is alive
+            manager.start();
+            assertEquals(WireProxyState.FAILED, manager.state());
+            assertTrue(manager.status().detailMessage().contains("overlapping"));
+            assertEquals(livePid, manager.status().pid());
+        } finally {
+            Process p = captured.get();
+            if (p != null) {
+                p.destroyForcibly();
+                p.waitFor(2, TimeUnit.SECONDS);
+            }
+            manager.close();
+        }
+    }
+
     private WireProxyManager scriptManager(
         String script,
         WireGuardLogger logger,
@@ -233,21 +311,61 @@ class WireProxyManagerTest {
     }
 
     @Test
-    void redactsKeysEchoedByWireProxyAndLogsDebugOutputAsInfo() throws Exception {
+    void redactsKnownSecretsSensitiveAssignmentsAndIniParseErrors() throws Exception {
         Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
         RecordingLogger logger = new RecordingLogger();
         String script = """
             #!/bin/sh
             echo "2026/01/01 00:00:00 invalid base64 string: SUPERSECRET" >&2
             echo "key-value delimiter not found: PresharedKey SUPERSECRET" >&2
+            echo "unclosed section: [Interface private=%s" >&2
+            echo "echoed priv=%s psk=%s pub=%s" >&2
+            echo "PrivateKey = arbitrary-leaked-token" >&2
+            echo "PresharedKey: another-leaked-token" >&2
             echo "DEBUG: handshake" >&2
             exec sleep 30
-            """;
+            """.formatted(PRIV_KEY, PRIV_KEY, PSK_KEY, PEER_PUB);
+
         try (WireProxyManager manager = scriptManager(script, logger, Map.of(), Duration.ofSeconds(2))) {
             manager.start();
             waitUntil(() -> logger.infos.contains("[WireProxy] DEBUG: handshake"), 3000);
+            String allLogs = logger.warns.toString() + logger.infos;
+            assertFalse(allLogs.contains("SUPERSECRET"), allLogs);
+            assertFalse(allLogs.contains(PRIV_KEY), allLogs);
+            assertFalse(allLogs.contains(PSK_KEY), allLogs);
+            assertFalse(allLogs.contains(PEER_PUB), allLogs);
+            assertFalse(allLogs.contains("arbitrary-leaked-token"), allLogs);
+            assertFalse(allLogs.contains("another-leaked-token"), allLogs);
             assertTrue(logger.warns.contains("[WireProxy] 2026/01/01 00:00:00 invalid base64 string: [REDACTED]"));
-            assertFalse((logger.warns.toString() + logger.infos).contains("SUPERSECRET"));
+        }
+    }
+
+    @Test
+    void nonExecutableWireProxyBinFailsFastAndClearsStaleMetadata() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX permissions");
+        Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), VALID_CONF, StandardCharsets.UTF_8);
+
+        Path nonExec = tempDir.resolve("not-executable-wireproxy");
+        Files.writeString(nonExec, "#!/bin/sh\necho hi\n");
+        Files.setPosixFilePermissions(nonExec, PosixFilePermissions.fromString("rw-r--r--"));
+
+        RecordingLogger logger = new RecordingLogger();
+        try (WireProxyManager manager = new WireProxyManager(
+            platform(tempDir, logger),
+            new BinaryExtractor(p -> null),
+            new WireProxyConfigManager(Map.of()),
+            HostPlatform.detect(),
+            Map.of(WireProxyManager.ENV_WIREPROXY_BIN, nonExec.toString()),
+            List.of(Duration.ofMillis(50)),
+            Duration.ofSeconds(10),
+            Duration.ofSeconds(1)
+        )) {
+            manager.start();
+            assertEquals(WireProxyState.FAILED, manager.state());
+            assertTrue(manager.status().detailMessage().contains("not executable"));
+            assertNull(manager.status().binaryPath());
+            assertNull(manager.status().configPath());
+            assertEquals(0, manager.status().restartCount());
         }
     }
 
@@ -317,7 +435,7 @@ class WireProxyManagerTest {
     }
 
     @Test
-    void uncheckedStartupFailureEndsInFailedStateAndCanBeRetried() throws Exception {
+    void uncheckedStartupFailureEndsInFailedStateClearsStaleMetadataAndCanBeRetried() throws Exception {
         RecordingLogger logger = new RecordingLogger();
         Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), VALID_CONF, StandardCharsets.UTF_8);
         try (WireProxyManager manager = new WireProxyManager(
@@ -332,6 +450,8 @@ class WireProxyManagerTest {
         )) {
             manager.start();
             assertEquals(WireProxyState.FAILED, manager.state());
+            assertNull(manager.status().binaryPath());
+            assertNull(manager.status().configPath());
             manager.start();
             assertEquals(2, logger.errors.size());
         }

@@ -1,15 +1,22 @@
 package com.github.ike2117.wireguard.config;
 
+import com.github.ike2117.wireguard.binary.BinaryExtractor;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -17,8 +24,21 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Manages {@code wireproxy.conf} generation, raw passthrough, environment variable overrides
- * (for Docker/Pterodactyl deployments), and validation of placeholder or malformed settings.
+ * Manages {@code wireproxy.conf} generation, environment variable overrides (for Docker/Pterodactyl),
+ * strict client-only / loopback-only validation, and private ({@code 0600}) runtime snapshot creation.
+ *
+ * <p>This wrapper operates strictly as an outbound WireGuard client:
+ * <ul>
+ *   <li>Only {@code [Interface]}, {@code [Peer]}, {@code [TCPClientTunnel]}, and {@code [UDPProxyTunnel]}
+ *       sections are permitted. Inbound/proxy sections ({@code [TCPServerTunnel]}, {@code [UDPServerTunnel]},
+ *       {@code [Socks5]}, {@code [http]}, {@code [SNI]}, or unknown sections) are rejected.</li>
+ *   <li>Fixed {@code [Interface] ListenPort} values are rejected so an ephemeral UDP port is always used.</li>
+ *   <li>Every {@code [TCPClientTunnel]} and {@code [UDPProxyTunnel]} must bind to a numeric loopback address
+ *       ({@code 127.0.0.0/8} or {@code [::1]}) and forward to a numeric {@code IP:port} target.</li>
+ *   <li>Every valid launch writes a private ({@code 0600}) runtime snapshot inside {@code configDir} so
+ *       edits to {@code wireproxy.conf} or a referenced {@code WGConfig} cannot bypass validation on watchdog
+ *       restarts.</li>
+ * </ul>
  *
  * <p>Secret values ({@code PrivateKey}, {@code PresharedKey}) are never logged or included in error messages.
  */
@@ -36,9 +56,17 @@ public final class WireProxyConfigManager {
     public static final String ENV_MTU = "WG_MTU";
     public static final String ENV_KEEPALIVE = "WG_KEEPALIVE";
 
-    /** Tunnel sections understood by wireproxy that {@code WG_BIND_ADDRESS} / {@code WG_TARGET} may override. */
-    private static final Set<String> TUNNEL_SECTIONS = Set.of(
-        "tcpservertunnel",
+    /** Allowed sections in strict client-only mode. */
+    private static final Set<String> ALLOWED_SECTIONS = Set.of(
+        "",
+        "interface",
+        "peer",
+        "tcpclienttunnel",
+        "udpproxytunnel"
+    );
+
+    /** Client tunnel sections that {@code WG_BIND_ADDRESS} / {@code WG_TARGET} may override. */
+    private static final Set<String> CLIENT_TUNNEL_SECTIONS = Set.of(
         "tcpclienttunnel",
         "udpproxytunnel"
     );
@@ -46,10 +74,12 @@ public final class WireProxyConfigManager {
     public record ResolutionResult(
         boolean configured,
         Path effectiveConfigPath,
+        String snapshotSha256,
         boolean temporaryRuntimeFile,
         boolean createdDefaultFile,
         String unconfiguredReason,
-        List<String> warnings
+        List<String> warnings,
+        Set<String> redactSecrets
     ) {}
 
     /** One INI section with lower-cased keys; the first occurrence of a key wins, as in wireproxy. */
@@ -66,18 +96,23 @@ public final class WireProxyConfigManager {
     }
 
     /**
-     * Generates a default {@code wireproxy.conf} if missing, applies any {@code WG_*} environment overrides
-     * while preserving all raw {@code wireproxy} sections/options, and checks for placeholder credentials.
+     * Generates a default client-only {@code wireproxy.conf} if missing, applies any {@code WG_*}
+     * environment overrides, enforces strict client-only / loopback-only validation, and writes a
+     * private ({@code 0600}) runtime configuration snapshot for {@code wireproxy}.
      */
     public ResolutionResult prepareConfig(Path configDir) throws IOException {
         Objects.requireNonNull(configDir, "configDir");
         Files.createDirectories(configDir);
 
         Path configFile = configDir.resolve(CONFIG_FILE_NAME);
+        rejectSymlink(configFile, CONFIG_FILE_NAME);
+
         boolean createdDefault = false;
-        if (!Files.exists(configFile)) {
+        if (!Files.exists(configFile, LinkOption.NOFOLLOW_LINKS)) {
             writePrivateFile(configFile, defaultTemplate());
             createdDefault = true;
+        } else if (!Files.isRegularFile(configFile, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException(CONFIG_FILE_NAME + " must be a regular file");
         }
 
         String content = readConfig(configFile);
@@ -87,21 +122,133 @@ public final class WireProxyConfigManager {
         }
 
         List<Section> sections = parseSections(content);
-        List<String> warnings = unsupportedSectionWarnings(sections);
-        String issue = findConfigurationIssue(sections, configDir, activeEnv);
+        Set<String> redactSecrets = new LinkedHashSet<>();
+
+        String wgConfig = sections.get(0).values().get("wgconfig");
+        String inlinedDeviceContent = null;
+        if (wgConfig != null) {
+            for (String key : activeEnv.keySet()) {
+                if (!key.equals(ENV_BIND_ADDRESS) && !key.equals(ENV_TARGET)) {
+                    cleanupRuntimeConfig(configDir);
+                    return unconfiguredResult(
+                        configFile,
+                        createdDefault,
+                        key + " cannot be combined with WGConfig; set the value in the referenced file"
+                    );
+                }
+            }
+            if (wgConfig.startsWith("$") || wgConfig.isBlank()) {
+                cleanupRuntimeConfig(configDir);
+                return unconfiguredResult(
+                    configFile,
+                    createdDefault,
+                    "WGConfig must be a static relative file path inside " + configDir.getFileName()
+                );
+            }
+            Path wgFile;
+            try {
+                wgFile = resolveConfinedWgConfig(configDir, wgConfig);
+            } catch (IOException e) {
+                cleanupRuntimeConfig(configDir);
+                return unconfiguredResult(configFile, createdDefault, e.getMessage());
+            }
+            inlinedDeviceContent = readConfig(wgFile);
+        }
+
+        List<Section> deviceSections = inlinedDeviceContent == null
+            ? sections
+            : parseSections(inlinedDeviceContent);
+
+        String issue = findConfigurationIssue(sections, deviceSections, inlinedDeviceContent != null, redactSecrets);
         if (issue != null) {
             cleanupRuntimeConfig(configDir);
-            return new ResolutionResult(false, configFile, false, createdDefault, issue, warnings);
+            return unconfiguredResult(configFile, createdDefault, issue);
         }
 
-        if (activeEnv.isEmpty()) {
-            cleanupRuntimeConfig(configDir);
-            return new ResolutionResult(true, configFile, false, createdDefault, null, warnings);
-        }
+        // Always materialize a private 0600 snapshot with any WGConfig inlined so watchdog restarts
+        // can never be bypassed by modifying wireproxy.conf or an external WGConfig while running.
+        String snapshotContent = inlinedDeviceContent == null
+            ? content
+            : inlineWgConfig(content, inlinedDeviceContent);
 
         Path runtimeFile = configDir.resolve(RUNTIME_CONFIG_FILE_NAME);
-        writePrivateFile(runtimeFile, content);
-        return new ResolutionResult(true, runtimeFile, true, createdDefault, null, warnings);
+        rejectSymlink(runtimeFile, RUNTIME_CONFIG_FILE_NAME);
+        writePrivateFile(runtimeFile, snapshotContent);
+        String snapshotSha256 = BinaryExtractor.sha256(
+            new ByteArrayInputStream(snapshotContent.getBytes(StandardCharsets.UTF_8))
+        );
+        return new ResolutionResult(
+            true,
+            runtimeFile,
+            snapshotSha256,
+            true,
+            createdDefault,
+            null,
+            List.of(),
+            Set.copyOf(redactSecrets)
+        );
+    }
+
+    private static ResolutionResult unconfiguredResult(Path configFile, boolean createdDefault, String reason) {
+        return new ResolutionResult(false, configFile, null, false, createdDefault, reason, List.of(), Set.of());
+    }
+
+    private static Path resolveConfinedWgConfig(Path configDir, String wgConfigValue) throws IOException {
+        Path rawPath = Path.of(wgConfigValue);
+        if (rawPath.isAbsolute()) {
+            throw new IOException("WGConfig must be a relative path inside the config directory");
+        }
+        Path baseReal = configDir.toRealPath();
+        Path candidate = configDir.resolve(rawPath).normalize();
+        if (!candidate.toAbsolutePath().normalize().startsWith(configDir.toAbsolutePath().normalize())) {
+            throw new IOException("WGConfig path escapes the config directory");
+        }
+
+        // Reject symlinks on every path component under configDir.
+        Path relative = configDir.toAbsolutePath().normalize().relativize(candidate.toAbsolutePath().normalize());
+        Path walk = configDir;
+        for (Path part : relative) {
+            walk = walk.resolve(part);
+            if (Files.isSymbolicLink(walk)) {
+                throw new IOException("WGConfig must not traverse or target a symbolic link: " + wgConfigValue);
+            }
+        }
+
+        if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("WGConfig file is not readable: " + candidate.getFileName());
+        }
+        if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(candidate)) {
+            throw new IOException("WGConfig file is not a readable regular file: " + candidate.getFileName());
+        }
+        Path candidateReal = candidate.toRealPath();
+        if (!candidateReal.startsWith(baseReal)) {
+            throw new IOException("WGConfig path escapes the config directory");
+        }
+        return candidate;
+    }
+
+    private static String inlineWgConfig(String outerContent, String wgContent) {
+        List<String> filtered = new ArrayList<>();
+        boolean topLevel = true;
+        for (String line : outerContent.split("\\R", -1)) {
+            if (sectionName(line) != null) {
+                topLevel = false;
+            }
+            if (topLevel) {
+                int delim = keyDelimiter(line);
+                if (delim > 0 && line.substring(0, delim).trim().equalsIgnoreCase("wgconfig")) {
+                    continue;
+                }
+            }
+            filtered.add(line);
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(wgContent.stripTrailing()).append("\n\n");
+        sb.append(String.join("\n", filtered).stripLeading());
+        if (!sb.toString().endsWith("\n")) {
+            sb.append('\n');
+        }
+        return sb.toString();
     }
 
     private static String readConfig(Path file) throws IOException {
@@ -114,14 +261,22 @@ public final class WireProxyConfigManager {
         }
     }
 
+    private static void rejectSymlink(Path path, String description) throws IOException {
+        if (Files.isSymbolicLink(path)) {
+            throw new IOException("Refusing to use symbolic link for " + description + ": " + path.toAbsolutePath());
+        }
+    }
+
     /**
      * Atomically writes {@code content} so that it is never readable by other users: on POSIX file systems
      * {@link Files#createTempFile} creates the file as {@code 0600} before any secret is written to it.
      */
     private static void writePrivateFile(Path target, String content) throws IOException {
+        rejectSymlink(target, target.getFileName().toString());
         Path temp = Files.createTempFile(target.getParent(), ".wireproxy-", ".tmp");
         try {
             Files.writeString(temp, content, StandardCharsets.UTF_8);
+            rejectSymlink(target, target.getFileName().toString());
             try {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException e) {
@@ -136,8 +291,12 @@ public final class WireProxyConfigManager {
         if (configDir == null) {
             return;
         }
+        Path runtime = configDir.resolve(RUNTIME_CONFIG_FILE_NAME);
+        if (Files.isSymbolicLink(runtime)) {
+            return;
+        }
         try {
-            Files.deleteIfExists(configDir.resolve(RUNTIME_CONFIG_FILE_NAME));
+            Files.deleteIfExists(runtime);
         } catch (IOException ignored) {
             // Best-effort cleanup
         }
@@ -145,8 +304,9 @@ public final class WireProxyConfigManager {
 
     public static String defaultTemplate() {
         return """
-            # WireGuard Minecraft (wireproxy) configuration
-            # Any valid wireproxy section/option is passed through untouched.
+            # WireGuard Minecraft (wireproxy) client-only configuration
+            # Allowed sections: [Interface], [Peer], [TCPClientTunnel], [UDPProxyTunnel].
+            # Inbound server/proxy sections and fixed [Interface] ListenPort values are rejected.
             # Container/Pterodactyl deployments may override values via environment variables:
             #   WG_PRIVATE_KEY, WG_PEER_PUBLIC_KEY, WG_PRESHARED_KEY, WG_ENDPOINT,
             #   WG_ADDRESS, WG_MTU, WG_KEEPALIVE, WG_BIND_ADDRESS, WG_TARGET
@@ -165,23 +325,12 @@ public final class WireProxyConfigManager {
             AllowedIPs = 10.66.66.0/24
             PersistentKeepalive = 25
 
-            # Expose the local Minecraft server (127.0.0.1:25565) on port 25565 of this WireGuard address:
-            [TCPServerTunnel]
-            ListenPort = 25565
-            Target = 127.0.0.1:25565
-
-            # Optional: RCON (TCP 25575)
-            # [TCPServerTunnel]
-            # ListenPort = 25575
-            # Target = 127.0.0.1:25575
-
-            # Optional: Outbound TCP tunnel to a remote mesh peer / proxy service
+            # Optional: Outbound TCP client tunnel (numeric loopback bind only -> remote WireGuard peer)
             # [TCPClientTunnel]
             # BindAddress = 127.0.0.1:25566
             # Target = 10.66.66.1:25565
 
-            # Optional: Outbound UDP tunnel (e.g. a remote Query or Simple Voice Chat port).
-            # wireproxy cannot expose local UDP services to the WireGuard network.
+            # Optional: Outbound UDP proxy tunnel (numeric loopback bind only -> remote WireGuard peer)
             # [UDPProxyTunnel]
             # BindAddress = 127.0.0.1:24454
             # Target = 10.66.66.1:24454
@@ -215,9 +364,9 @@ public final class WireProxyConfigManager {
 
     /**
      * Applies environment variable overrides into the raw {@code wireproxy.conf} text while preserving
-     * all unrelated sections, comments, and arbitrary {@code wireproxy} directives.
+     * client-only tunnel sections and comments. Never creates inbound server sections.
      */
-    static String applyEnvOverrides(String rawContent, Map<String, String> overrides) throws IOException {
+    static String applyEnvOverrides(String rawContent, Map<String, String> overrides) {
         Map<String, String> interfaceOverrides = new LinkedHashMap<>();
         copyIfPresent(overrides, ENV_PRIVATE_KEY, interfaceOverrides, "PrivateKey");
         copyIfPresent(overrides, ENV_ADDRESS, interfaceOverrides, "Address");
@@ -229,9 +378,13 @@ public final class WireProxyConfigManager {
         copyIfPresent(overrides, ENV_ENDPOINT, peerOverrides, "Endpoint");
         copyIfPresent(overrides, ENV_KEEPALIVE, peerOverrides, "PersistentKeepalive");
 
+        Map<String, String> tunnelOverrides = new LinkedHashMap<>();
+        copyIfPresent(overrides, ENV_BIND_ADDRESS, tunnelOverrides, "BindAddress");
+        copyIfPresent(overrides, ENV_TARGET, tunnelOverrides, "Target");
+
         boolean interfacePending = !interfaceOverrides.isEmpty();
         boolean peerPending = !peerOverrides.isEmpty();
-        boolean tunnelPending = overrides.containsKey(ENV_BIND_ADDRESS) || overrides.containsKey(ENV_TARGET);
+        boolean tunnelPending = !tunnelOverrides.isEmpty();
 
         List<String> out = new ArrayList<>();
         Map<String, String> pending = Map.of();
@@ -251,9 +404,9 @@ public final class WireProxyConfigManager {
                 } else if (peerPending && section.equals("peer")) {
                     peerPending = false;
                     pending = peerOverrides;
-                } else if (tunnelPending && TUNNEL_SECTIONS.contains(section)) {
+                } else if (tunnelPending && CLIENT_TUNNEL_SECTIONS.contains(section)) {
                     tunnelPending = false;
-                    pending = tunnelOverrides(section, overrides);
+                    pending = tunnelOverrides;
                 }
                 continue;
             }
@@ -271,122 +424,121 @@ public final class WireProxyConfigManager {
             appendSection(out, "Peer", peerOverrides);
         }
         if (tunnelPending) {
-            appendSection(out, "TCPServerTunnel", tunnelOverrides("tcpservertunnel", overrides));
+            // Only create a client-only tunnel section; strict validation checks numeric loopback BindAddress
+            // and numeric Target before startup is allowed.
+            appendSection(out, "TCPClientTunnel", tunnelOverrides);
         }
 
         String result = String.join("\n", out);
         return result.endsWith("\n") ? result : result + "\n";
     }
 
-    /** {@code [TCPServerTunnel]} listens on a port of the WireGuard address and has no {@code BindAddress}. */
-    private static Map<String, String> tunnelOverrides(String section, Map<String, String> overrides)
-        throws IOException {
-        Map<String, String> result = new LinkedHashMap<>();
-        String bindAddress = overrides.get(ENV_BIND_ADDRESS);
-        if (bindAddress != null) {
-            if (section.equals("tcpservertunnel")) {
-                String port = bindAddress.substring(bindAddress.lastIndexOf(':') + 1).trim();
-                if (!isPort(port)) {
-                    throw new IOException(ENV_BIND_ADDRESS + " must end in a port between 1 and 65535");
-                }
-                result.put("ListenPort", port);
-            } else {
-                result.put("BindAddress", bindAddress);
-            }
-        }
-        copyIfPresent(overrides, ENV_TARGET, result, "Target");
-        return result;
-    }
-
-    private static boolean isPort(String value) {
-        try {
-            int port = Integer.parseInt(value);
-            return port >= 1 && port <= 65535;
-        } catch (NumberFormatException e) {
-            return false;
-        }
-    }
-
-    private static List<String> unsupportedSectionWarnings(List<Section> sections) {
-        List<String> warnings = new ArrayList<>();
-        for (Section section : sections) {
-            if (section.name().equals("udpservertunnel") || section.name().equals("udpclienttunnel")) {
-                warnings.add(
-                    "wireproxy has no [" + section.name() + "] section and ignores it. Use [UDPProxyTunnel] for "
-                        + "outbound UDP; exposing local UDP services over WireGuard is not supported by wireproxy."
-                );
-            }
-        }
-        return warnings;
-    }
-
     /**
-     * Finds missing, placeholder or malformed settings that would make wireproxy exit immediately.
+     * Enforces strict client-only / loopback-only policy and outbound field validation.
      * Never includes key material in the returned description.
      */
-    private String findConfigurationIssue(List<Section> sections, Path configDir, Map<String, String> activeEnv)
-        throws IOException {
-        List<Section> device = sections;
-        String wgConfig = sections.get(0).values().get("wgconfig");
-        if (wgConfig != null) {
-            // wireproxy reads [Interface] and [Peer] from this file instead.
-            for (String key : activeEnv.keySet()) {
-                if (!key.equals(ENV_BIND_ADDRESS) && !key.equals(ENV_TARGET)) {
-                    return key + " cannot be combined with WGConfig; set the value in the referenced file";
+    private String findConfigurationIssue(
+        List<Section> outerSections,
+        List<Section> deviceSections,
+        boolean usedExternalWgConfig,
+        Set<String> redactSecrets
+    ) {
+        // 1. Strict section allowlist on outer config.
+        for (Section section : outerSections) {
+            if (!ALLOWED_SECTIONS.contains(section.name())) {
+                return "Section [" + section.name() + "] is not allowed in client-only mode "
+                    + "(allowed: [Interface], [Peer], [TCPClientTunnel], [UDPProxyTunnel])";
+            }
+        }
+        // If WGConfig was used, only [Interface] and [Peer] are allowed inside the referenced file.
+        if (usedExternalWgConfig) {
+            for (Section section : deviceSections) {
+                if (!section.name().isEmpty()
+                    && !section.name().equals("interface")
+                    && !section.name().equals("peer")) {
+                    return "Section [" + section.name() + "] is not allowed inside WGConfig "
+                        + "(only [Interface] and [Peer] are permitted)";
                 }
             }
-            Path wgFile = configDir.resolve(wgConfig);
-            if (!Files.isReadable(wgFile)) {
-                return "WGConfig file is not readable: " + wgFile;
-            }
-            device = parseSections(readConfig(wgFile));
         }
 
-        String privateKey = null;
+        // 2. Validate [Interface] and [Peer] sections.
         int interfaces = 0;
+        Section iface = null;
         List<Section> peers = new ArrayList<>();
-        for (Section section : device) {
+        for (Section section : deviceSections) {
             if (section.name().equals("interface")) {
                 interfaces++;
-                privateKey = section.values().get("privatekey");
+                iface = section;
             } else if (section.name().equals("peer")) {
                 peers.add(section);
             }
         }
+        if (interfaces == 0) {
+            return keyIssue("[Interface] PrivateKey", null, redactSecrets);
+        }
         if (interfaces > 1) {
             return "exactly one [Interface] section is allowed";
         }
-        String issue = keyIssue("[Interface] PrivateKey", privateKey);
+        String listenPort = iface.values().get("listenport");
+        if (listenPort != null && !listenPort.isBlank()) {
+            return "[Interface] ListenPort is not allowed in client-only mode (an ephemeral UDP port is used)";
+        }
+        String mtu = iface.values().get("mtu");
+        if (mtu != null && !mtu.isBlank()) {
+            if (mtu.startsWith("$") || !isIntInRange(mtu, 576, 65535)) {
+                return "[Interface] MTU must be an integer between 576 and 65535";
+            }
+        }
+        String issue = keyIssue("[Interface] PrivateKey", iface.values().get("privatekey"), redactSecrets);
         if (issue != null) {
             return issue;
         }
         if (peers.isEmpty()) {
-            return keyIssue("[Peer] PublicKey", null);
+            return keyIssue("[Peer] PublicKey", null, redactSecrets);
         }
+
         for (Section peer : peers) {
-            issue = keyIssue("[Peer] PublicKey", peer.values().get("publickey"));
+            issue = keyIssue("[Peer] PublicKey", peer.values().get("publickey"), redactSecrets);
             if (issue == null && peer.values().containsKey("presharedkey")) {
-                issue = keyIssue("[Peer] PresharedKey", peer.values().get("presharedkey"));
-            }
-            String endpoint = peer.values().get("endpoint");
-            if (issue == null && endpoint != null && isPlaceholderEndpoint(endpoint)) {
-                issue = "[Peer] Endpoint is still set to an example placeholder (" + endpoint + ")";
+                issue = keyIssue("[Peer] PresharedKey", peer.values().get("presharedkey"), redactSecrets);
             }
             if (issue != null) {
                 return issue;
             }
+            String endpoint = peer.values().get("endpoint");
+            issue = validatePeerEndpoint(endpoint);
+            if (issue != null) {
+                return issue;
+            }
+            String keepalive = peer.values().get("persistentkeepalive");
+            if (keepalive != null && !keepalive.isBlank()) {
+                if (keepalive.startsWith("$") || !isIntInRange(keepalive, 0, 65535)) {
+                    return "[Peer] PersistentKeepalive must be an integer between 0 and 65535";
+                }
+            }
         }
-        for (Section section : sections) {
-            if (section.name().equals("tcpservertunnel")
-                && (section.values().getOrDefault("listenport", "").isBlank()
-                    || section.values().getOrDefault("target", "").isBlank())) {
-                return "[TCPServerTunnel] requires ListenPort and Target (wireproxy has no BindAddress option here)";
+
+        // 3. Validate every client tunnel section: numeric loopback BindAddress + numeric IP:port Target.
+        for (Section section : outerSections) {
+            if (CLIENT_TUNNEL_SECTIONS.contains(section.name())) {
+                String label = section.name().equals("tcpclienttunnel") ? "[TCPClientTunnel]" : "[UDPProxyTunnel]";
+                String bindAddress = section.values().get("bindaddress");
+                issue = validateLoopbackBindAddress(label, bindAddress);
+                if (issue != null) {
+                    return issue;
+                }
+                String target = section.values().get("target");
+                issue = validateNumericHostPort(label + " Target", target, false);
+                if (issue != null) {
+                    return issue;
+                }
             }
         }
         return null;
     }
 
-    private String keyIssue(String name, String configuredValue) {
+    private String keyIssue(String name, String configuredValue, Set<String> redactSecrets) {
         String value = configuredValue;
         if (value != null && value.startsWith("$") && !name.endsWith("PresharedKey")) {
             // wireproxy expands these references itself.
@@ -400,12 +552,160 @@ public final class WireProxyConfigManager {
         }
         try {
             if (Base64.getDecoder().decode(value).length == 32 && value.length() == 44) {
+                redactSecrets.add(value);
                 return null;
             }
         } catch (IllegalArgumentException ignored) {
             // Reported below without echoing the value.
         }
         return name + " is not a valid WireGuard key (expected 32 bytes encoded as base64)";
+    }
+
+    private static String validatePeerEndpoint(String endpoint) {
+        if (endpoint == null || endpoint.isBlank()) {
+            return "[Peer] Endpoint is required in client-only mode";
+        }
+        if (endpoint.startsWith("$")) {
+            return "[Peer] Endpoint must not use $VAR expansion; specify host:port explicitly";
+        }
+        if (isPlaceholderEndpoint(endpoint)) {
+            return "[Peer] Endpoint is still set to an example placeholder (" + endpoint + ")";
+        }
+        HostPort parsed = parseHostPort(endpoint);
+        if (parsed == null || parsed.host().isEmpty() || !isPort(parsed.port())) {
+            return "[Peer] Endpoint must be in host:port or [ipv6]:port format with port 1-65535";
+        }
+        if (parsed.bracketedIpv6() && parseIpv6Literal(parsed.host()) == null) {
+            return "[Peer] Endpoint contains an invalid bracketed IPv6 literal";
+        }
+        if (!parsed.bracketedIpv6() && parsed.host().indexOf(':') >= 0) {
+            return "[Peer] IPv6 Endpoint must be bracketed as [ipv6]:port";
+        }
+        return null;
+    }
+
+    private static String validateLoopbackBindAddress(String sectionLabel, String bindAddress) {
+        return validateNumericHostPort(sectionLabel + " BindAddress", bindAddress, true);
+    }
+
+    private static String validateNumericHostPort(String fieldLabel, String value, boolean requireLoopback) {
+        if (value == null || value.isBlank()) {
+            return fieldLabel + " is required";
+        }
+        if (value.startsWith("$") || value.contains("$")) {
+            return fieldLabel + " must be a literal numeric address without $VAR expansion";
+        }
+        HostPort parsed = parseHostPort(value);
+        if (parsed == null || parsed.host().isEmpty() || !isPort(parsed.port())) {
+            return fieldLabel + " must be a numeric IP:port (or [::1]:port) with port 1-65535";
+        }
+        if (parsed.bracketedIpv6()) {
+            Inet6Address ipv6 = parseIpv6Literal(parsed.host());
+            if (ipv6 == null) {
+                return fieldLabel + " must use a valid numeric IPv6 literal";
+            }
+            if (requireLoopback && !ipv6.isLoopbackAddress()) {
+                return fieldLabel + " must bind to a numeric loopback address (127.0.0.0/8 or [::1])";
+            }
+            return null;
+        }
+        int[] octets = parseIpv4Literal(parsed.host());
+        if (octets == null) {
+            return requireLoopback
+                ? fieldLabel + " must bind to a numeric loopback address (127.0.0.0/8 or [::1]); hostnames and wildcards are not allowed"
+                : fieldLabel + " must use a numeric IPv4:port or [IPv6]:port";
+        }
+        if (requireLoopback && octets[0] != 127) {
+            return fieldLabel + " must bind to a numeric loopback address (127.0.0.0/8 or [::1])";
+        }
+        return null;
+    }
+
+    private record HostPort(String host, String port, boolean bracketedIpv6) {}
+
+    private static HostPort parseHostPort(String raw) {
+        String s = raw.trim();
+        if (s.startsWith("[")) {
+            int close = s.indexOf(']');
+            if (close <= 1 || close + 2 > s.length() || s.charAt(close + 1) != ':') {
+                return null;
+            }
+            return new HostPort(s.substring(1, close), s.substring(close + 2), true);
+        }
+        int colon = s.lastIndexOf(':');
+        if (colon <= 0 || colon == s.length() - 1) {
+            return null;
+        }
+        if (s.indexOf(':') != colon) {
+            return null;
+        }
+        return new HostPort(s.substring(0, colon), s.substring(colon + 1), false);
+    }
+
+    private static int[] parseIpv4Literal(String host) {
+        String[] parts = host.split("\\.", -1);
+        if (parts.length != 4) {
+            return null;
+        }
+        int[] octets = new int[4];
+        for (int i = 0; i < 4; i++) {
+            String p = parts[i];
+            if (p.isEmpty() || p.length() > 3) {
+                return null;
+            }
+            for (int c = 0; c < p.length(); c++) {
+                if (p.charAt(c) < '0' || p.charAt(c) > '9') {
+                    return null;
+                }
+            }
+            int v = Integer.parseInt(p);
+            if (v < 0 || v > 255) {
+                return null;
+            }
+            octets[i] = v;
+        }
+        return octets;
+    }
+
+    private static Inet6Address parseIpv6Literal(String host) {
+        if (host.isEmpty() || host.indexOf(':') < 0) {
+            return null;
+        }
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex && c != ':' && c != '.') {
+                return null;
+            }
+        }
+        try {
+            InetAddress addr = InetAddress.getByName(host);
+            return (addr instanceof Inet6Address ipv6) ? ipv6 : null;
+        } catch (UnknownHostException e) {
+            return null;
+        }
+    }
+
+    private static boolean isPort(String value) {
+        return isIntInRange(value, 1, 65535);
+    }
+
+    private static boolean isIntInRange(String value, int min, int max) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        try {
+            int n = Integer.parseInt(value);
+            return n >= min && n <= max;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     private static boolean isPlaceholderOrBlank(String value) {

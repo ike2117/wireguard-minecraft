@@ -99,10 +99,11 @@ public final class PublicReflection {
     }
 
     /**
-     * Whether an FML {@code FMLEnvironment} class reports a physical client ({@code getDist()} on recent NeoForge,
-     * the {@code dist} field elsewhere). Unresolvable environments are treated as servers.
+     * Whether an FML {@code FMLEnvironment} class explicitly reports {@code DEDICATED_SERVER}
+     * ({@code getDist()} on recent NeoForge, the {@code dist} field elsewhere).
+     * Fails closed ({@code false}) for physical clients and unresolvable/unknown environments.
      */
-    public static boolean isPhysicalClient(String fmlEnvironmentClass) {
+    public static boolean isDedicatedServer(String fmlEnvironmentClass) {
         try {
             Class<?> environment = Class.forName(fmlEnvironmentClass);
             Object dist;
@@ -111,7 +112,7 @@ public final class PublicReflection {
             } catch (NoSuchMethodException e) {
                 dist = environment.getField("dist").get(null);
             }
-            return dist instanceof Enum<?> value && "CLIENT".equals(value.name());
+            return dist instanceof Enum<?> value && "DEDICATED_SERVER".equals(value.name());
         } catch (ReflectiveOperationException | LinkageError e) {
             return false;
         }
