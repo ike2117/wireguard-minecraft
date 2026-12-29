@@ -4,7 +4,7 @@ license="All Rights Reserved"
 
 [[mods]]
 modId="wireguard_minecraft"
-version="0.2.0"
+version="0.2.1"
 displayName="WireGuard Minecraft"
 displayTest="IGNORE_ALL_VERSION"
 description='''
