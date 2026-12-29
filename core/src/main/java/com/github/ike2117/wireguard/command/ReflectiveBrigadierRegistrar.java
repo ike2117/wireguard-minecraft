@@ -27,6 +27,16 @@ public final class ReflectiveBrigadierRegistrar {
      * @return {@code true} if at least one root command was registered; {@code false} otherwise.
      */
     public static boolean register(Object dispatcher, WireGuardCommandHandler handler, WireGuardLogger logger) {
+        // Not the dispatcher's loader: on Forge/NeoForge, Brigadier's module layer need not see Minecraft's classes.
+        return register(dispatcher, handler, logger, ReflectiveBrigadierRegistrar.class.getClassLoader());
+    }
+
+    static boolean register(
+        Object dispatcher,
+        WireGuardCommandHandler handler,
+        WireGuardLogger logger,
+        ClassLoader minecraftLoader
+    ) {
         if (dispatcher == null) {
             return false;
         }
@@ -45,7 +55,7 @@ public final class ReflectiveBrigadierRegistrar {
             Object rootNode = dispatcher.getClass().getMethod("getRoot").invoke(dispatcher);
             Method getChildMethod = rootNode.getClass().getMethod("getChild", String.class);
 
-            Predicate<Object> opOrConsoleCheck = ReflectiveBrigadierRegistrar::hasOperatorPermission;
+            Predicate<?> opOrConsoleCheck = createRequirement(minecraftLoader);
 
             int registered = 0;
             for (String rootName : new String[] { "wireguard", "wg" }) {
@@ -75,6 +85,33 @@ public final class ReflectiveBrigadierRegistrar {
             logger.warn("Could not register Brigadier /wireguard commands reflectively: " + PublicReflection.describe(t));
             return false;
         }
+    }
+
+    /**
+     * Creates the {@code requires(...)} predicate. MC 26.4.1 refuses to start with any predicate other than its own
+     * {@code PermissionProviderCheck}, so that type is used wherever it exists under its Mojang name (MC 1.21.11+);
+     * versions without it (or with it obfuscated) accept arbitrary predicates.
+     *
+     * @throws ReflectiveOperationException if the type exists but cannot be built. Callers must then not register
+     *     anything: a plain predicate could crash the server, and a weaker check would expose the commands.
+     */
+    private static Predicate<?> createRequirement(ClassLoader minecraftLoader) throws ReflectiveOperationException {
+        String pkg = "net.minecraft.server.permissions.";
+        Class<?> providerCheckClass;
+        try {
+            providerCheckClass = Class.forName(pkg + "PermissionProviderCheck", true, minecraftLoader);
+        } catch (ClassNotFoundException e) {
+            return ReflectiveBrigadierRegistrar::hasOperatorPermission;
+        }
+        // new PermissionProviderCheck<>(new PermissionCheck.Require(Permissions.COMMANDS_GAMEMASTER))
+        Object gamemaster = Class.forName(pkg + "Permissions", true, minecraftLoader)
+            .getField("COMMANDS_GAMEMASTER").get(null);
+        Object require = Class.forName(pkg + "PermissionCheck$Require", true, minecraftLoader)
+            .getConstructor(Class.forName(pkg + "Permission", true, minecraftLoader))
+            .newInstance(gamemaster);
+        return (Predicate<?>) providerCheckClass
+            .getConstructor(Class.forName(pkg + "PermissionCheck", true, minecraftLoader))
+            .newInstance(require);
     }
 
     private static Object createCommandProxy(

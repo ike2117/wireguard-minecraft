@@ -13,6 +13,7 @@ import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import com.mojang.brigadier.tree.CommandNode;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,6 +21,11 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import net.minecraft.server.permissions.PermissionCheck;
+import net.minecraft.server.permissions.PermissionProviderCheck;
+import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.server.permissions.PermissionSetSupplier;
+import net.minecraft.server.permissions.Permissions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -48,12 +54,35 @@ class ReflectiveBrigadierRegistrarTest {
         }
     }
 
-    public interface PermissionSet {
-        boolean hasPermission(Object permission);
+    /** Permission sets (MC 1.21.11+). */
+    public record PermissionSetSource(PermissionSet permissions) implements PermissionSetSupplier {}
+
+    private static final PermissionSetSource GAMEMASTER =
+        new PermissionSetSource(permission -> permission == Permissions.COMMANDS_GAMEMASTER);
+    private static final PermissionSetSource UNPRIVILEGED = new PermissionSetSource(permission -> false);
+
+    /** Class loader for a Minecraft version that lacks the given permission API class. */
+    private static ClassLoader minecraftWithout(String simpleName) {
+        return new ClassLoader(ReflectiveBrigadierRegistrarTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (name.equals("net.minecraft.server.permissions." + simpleName)) {
+                    throw new ClassNotFoundException(name);
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
     }
 
-    /** Permission sets (MC 1.21.11+). */
-    public record PermissionSetSource(PermissionSet permissions) {}
+    /** Registers as on Minecraft versions predating {@code PermissionProviderCheck}. */
+    private static boolean registerLegacy(
+        CommandDispatcher<Object> dispatcher,
+        WireGuardCommandHandler handler,
+        WireGuardLogger logger
+    ) {
+        return ReflectiveBrigadierRegistrar.register(
+            dispatcher, handler, logger, minecraftWithout("PermissionProviderCheck"));
+    }
 
     public record UnknownSource() {}
 
@@ -127,9 +156,8 @@ class ReflectiveBrigadierRegistrarTest {
         assertFalse(ReflectiveBrigadierRegistrar.hasOperatorPermission(new SrgSource(0)));
         assertTrue(ReflectiveBrigadierRegistrar.hasOperatorPermission(new IntermediarySource(2)));
         assertFalse(ReflectiveBrigadierRegistrar.hasOperatorPermission(new IntermediarySource(1)));
-        assertTrue(ReflectiveBrigadierRegistrar.hasOperatorPermission(
-            new PermissionSetSource("commands.gamemaster"::equals)));
-        assertFalse(ReflectiveBrigadierRegistrar.hasOperatorPermission(new PermissionSetSource(p -> false)));
+        assertTrue(ReflectiveBrigadierRegistrar.hasOperatorPermission(GAMEMASTER));
+        assertFalse(ReflectiveBrigadierRegistrar.hasOperatorPermission(UNPRIVILEGED));
         assertFalse(ReflectiveBrigadierRegistrar.hasOperatorPermission(new UnknownSource()));
         assertFalse(ReflectiveBrigadierRegistrar.hasOperatorPermission(null));
     }
@@ -142,7 +170,7 @@ class ReflectiveBrigadierRegistrarTest {
         WireGuardCommandHandler handler =
             new WireGuardCommandHandler(platform, new WireProxyManager(platform), Runnable::run);
         CommandDispatcher<Object> dispatcher = new CommandDispatcher<>();
-        assertTrue(ReflectiveBrigadierRegistrar.register(dispatcher, handler, platform.logger()));
+        assertTrue(registerLegacy(dispatcher, handler, platform.logger()));
 
         for (String command : new String[] { "wireguard", "wireguard status", "wg status" }) {
             infos.clear();
@@ -183,6 +211,59 @@ class ReflectiveBrigadierRegistrarTest {
     }
 
     @Test
+    void usesPermissionProviderCheckRequirementWhenMinecraftHasIt() throws Exception {
+        List<String> infos = new ArrayList<>();
+        List<String> warns = new ArrayList<>();
+        WireGuardPlatform platform = testPlatform(infos, warns);
+        WireGuardCommandHandler handler =
+            new WireGuardCommandHandler(platform, new WireProxyManager(platform), Runnable::run);
+        CommandDispatcher<Object> dispatcher = new CommandDispatcher<>();
+        assertTrue(ReflectiveBrigadierRegistrar.register(dispatcher, handler, platform.logger()));
+        assertTrue(warns.isEmpty(), warns.toString());
+
+        // MC 26.4.1 validates every node in the tree, not only the roots.
+        PermissionProviderCheck<?> expected =
+            new PermissionProviderCheck<>(new PermissionCheck.Require(Permissions.COMMANDS_GAMEMASTER));
+        for (String rootName : new String[] { "wireguard", "wg" }) {
+            CommandNode<Object> root = dispatcher.getRoot().getChild(rootName);
+            assertEquals(expected, root.getRequirement());
+            assertEquals(WireGuardCommandHandler.SUBCOMMANDS.size(), root.getChildren().size());
+            for (CommandNode<Object> child : root.getChildren()) {
+                assertEquals(expected, child.getRequirement());
+            }
+        }
+
+        assertEquals(1, dispatcher.execute("wg status", GAMEMASTER));
+        assertTrue(infos.get(0).contains("state=STOPPED"), infos.toString());
+        assertThrows(CommandSyntaxException.class, () -> dispatcher.execute("wireguard", UNPRIVILEGED));
+        assertThrows(CommandSyntaxException.class, () -> dispatcher.execute("wg stop", UNPRIVILEGED));
+
+        // The callback rechecks authorization even when requires(...) is bypassed.
+        infos.clear();
+        var stop = dispatcher.getRoot().getChild("wg").getChild("stop").getCommand();
+        assertEquals(0, stop.run(new CommandContext<>(
+            UNPRIVILEGED, "wg stop", java.util.Map.of(), stop, dispatcher.getRoot(), List.of(),
+            com.mojang.brigadier.context.StringRange.at(0), null, null, false)));
+        assertEquals(List.of("You do not have permission to manage WireGuard."), infos);
+    }
+
+    @Test
+    void registersNothingWhenPermissionProviderCheckCannotBeBuilt() {
+        for (String missing : new String[] { "Permissions", "Permission", "PermissionCheck", "PermissionCheck$Require" }) {
+            List<String> warns = new ArrayList<>();
+            WireGuardPlatform platform = testPlatform(new ArrayList<>(), warns);
+            WireGuardCommandHandler handler =
+                new WireGuardCommandHandler(platform, new WireProxyManager(platform), Runnable::run);
+            CommandDispatcher<Object> dispatcher = new CommandDispatcher<>();
+
+            assertFalse(ReflectiveBrigadierRegistrar.register(
+                dispatcher, handler, platform.logger(), minecraftWithout(missing)));
+            assertTrue(dispatcher.getRoot().getChildren().isEmpty());
+            assertEquals(1, warns.size(), warns.toString());
+        }
+    }
+
+    @Test
     void skipsPreExistingCommandAliasInsteadOfMergingIntoWeakerNode() throws Exception {
         List<String> infos = new ArrayList<>();
         List<String> warns = new ArrayList<>();
@@ -194,7 +275,7 @@ class ReflectiveBrigadierRegistrarTest {
         // Simulate WorldGuard or another plugin already owning /wg with a permissive predicate.
         dispatcher.register(LiteralArgumentBuilder.literal("wg").requires(s -> true).executes(ctx -> 99));
 
-        assertTrue(ReflectiveBrigadierRegistrar.register(dispatcher, handler, platform.logger()));
+        assertTrue(registerLegacy(dispatcher, handler, platform.logger()));
         assertTrue(warns.stream().anyMatch(w -> w.contains("'/wg'")), warns.toString());
 
         // /wg must NOT have received WireGuard subcommands
@@ -255,7 +336,7 @@ class ReflectiveBrigadierRegistrarTest {
             worker.start();
         });
         CommandDispatcher<Object> dispatcher = new CommandDispatcher<>();
-        assertTrue(ReflectiveBrigadierRegistrar.register(dispatcher, handler, platform.logger()));
+        assertTrue(registerLegacy(dispatcher, handler, platform.logger()));
 
         // No server, a server without execute(Runnable), a server refusing the task, and one running it on the worker.
         for (Object server : new Object[] { null, new Object(), new RejectingServer(), new FakeServer() }) {
