@@ -28,13 +28,14 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
     private static final Logger FALLBACK_LOGGER = Logger.getLogger("wireguard-minecraft-velocity");
 
     private final ProxyServer proxyServer;
-    private final org.slf4j.Logger slf4jLogger;
     private final Path dataDirectory;
     private final WireGuardLogger logger;
 
     private WireGuardBootstrapSupport support;
     private WireGuardCommandHandler commandHandler;
-    private boolean commandRegistered;
+    private CommandMeta registeredCommandMeta;
+    private boolean initialized;
+    private boolean shutdown;
 
     @Inject
     public VelocityWireGuardBootstrap(
@@ -51,15 +52,17 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
             WireGuardBootstrapSupport support,
             WireGuardCommandHandler commandHandler) {
         this.proxyServer = proxyServer;
-        this.slf4jLogger = logger;
         this.dataDirectory = dataDirectory != null ? dataDirectory : DEFAULT_CONFIG_DIR;
-        this.logger = createLogger(this.slf4jLogger);
+        this.logger = createLogger(logger);
         this.support = support;
         this.commandHandler = commandHandler;
     }
 
     @Subscribe
-    public void onProxyInitialize(ProxyInitializeEvent event) {
+    public synchronized void onProxyInitialize(ProxyInitializeEvent event) {
+        if (this.shutdown || this.initialized) {
+            return;
+        }
         if (this.support == null) {
             this.support = new WireGuardBootstrapSupport(this);
         }
@@ -67,17 +70,22 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
             this.commandHandler = new WireGuardCommandHandler(this, this.support);
         }
         registerCommand();
+        this.initialized = true;
         this.commandHandler.startAsync();
     }
 
     @Subscribe
-    public void onProxyShutdown(ProxyShutdownEvent event) {
+    public synchronized void onProxyShutdown(ProxyShutdownEvent event) {
+        this.shutdown = true;
         unregisterCommand();
-        if (this.support != null) {
-            this.support.close();
-        }
-        if (this.commandHandler != null) {
-            this.commandHandler.close();
+        try {
+            if (this.support != null) {
+                this.support.close();
+            }
+        } finally {
+            if (this.commandHandler != null) {
+                this.commandHandler.close();
+            }
         }
     }
 
@@ -92,39 +100,57 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
                 this.logger.warn("CommandManager is unavailable; skipping /wireguard command registration.");
                 return;
             }
-            CommandMeta meta = commandManager.metaBuilder("wireguard")
-                .aliases("wg")
-                .plugin(this)
-                .build();
+            boolean wireguardTaken = commandManager.hasCommand("wireguard");
+            boolean wgTaken = commandManager.hasCommand("wg");
+            if (wireguardTaken) {
+                this.logger.warn("Skipping Velocity command '/wireguard' because another plugin already registered it.");
+            }
+            if (wgTaken) {
+                this.logger.warn("Skipping Velocity command alias '/wg' because another plugin already registered it.");
+            }
+            if (wireguardTaken && wgTaken) {
+                return;
+            }
+
+            CommandMeta.Builder builder;
+            if (!wireguardTaken) {
+                builder = commandManager.metaBuilder("wireguard");
+                if (!wgTaken) {
+                    builder = builder.aliases("wg");
+                }
+            } else {
+                builder = commandManager.metaBuilder("wg");
+            }
+            CommandMeta meta = builder.plugin(this).build();
             commandManager.register(meta, new VelocityWireGuardCommand(this.commandHandler, this.logger));
-            this.commandRegistered = true;
+            this.registeredCommandMeta = meta;
         } catch (Throwable t) {
             this.logger.error("Failed to register /wireguard command on Velocity.", t);
         }
     }
 
     private void unregisterCommand() {
-        if (!this.commandRegistered || this.proxyServer == null) {
+        if (this.registeredCommandMeta == null || this.proxyServer == null) {
+            this.registeredCommandMeta = null;
             return;
         }
+        CommandMeta meta = this.registeredCommandMeta;
+        this.registeredCommandMeta = null;
         try {
             CommandManager commandManager = this.proxyServer.getCommandManager();
             if (commandManager != null) {
-                commandManager.unregister("wireguard");
-                commandManager.unregister("wg");
+                commandManager.unregister(meta);
             }
         } catch (Throwable t) {
             this.logger.warn("Failed to unregister /wireguard command on shutdown: " + t.getClass().getSimpleName());
-        } finally {
-            this.commandRegistered = false;
         }
     }
 
-    WireGuardBootstrapSupport support() {
+    synchronized WireGuardBootstrapSupport support() {
         return this.support;
     }
 
-    WireGuardCommandHandler commandHandler() {
+    synchronized WireGuardCommandHandler commandHandler() {
         return this.commandHandler;
     }
 
@@ -158,7 +184,11 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
 
                 @Override
                 public void error(String message, Throwable throwable) {
-                    slf4j.error(message, throwable);
+                    if (throwable == null) {
+                        slf4j.error(message);
+                    } else {
+                        slf4j.error(message, throwable);
+                    }
                 }
             };
         }
@@ -175,7 +205,11 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
 
             @Override
             public void error(String message, Throwable throwable) {
-                FALLBACK_LOGGER.log(Level.SEVERE, message, throwable);
+                if (throwable == null) {
+                    FALLBACK_LOGGER.severe(message);
+                } else {
+                    FALLBACK_LOGGER.log(Level.SEVERE, message, throwable);
+                }
             }
         };
     }

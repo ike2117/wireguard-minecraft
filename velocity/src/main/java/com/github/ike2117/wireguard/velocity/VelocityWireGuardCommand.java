@@ -75,6 +75,9 @@ final class VelocityWireGuardCommand implements SimpleCommand {
     }
 
     private void deliverReplySafely(CommandSource source, String message) {
+        if (message == null) {
+            return;
+        }
         try {
             source.sendMessage(Component.text(message));
         } catch (Throwable t) {

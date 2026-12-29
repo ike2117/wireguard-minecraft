@@ -232,11 +232,20 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
 
                 if (name.startsWith("net/minecraftforge/")
                     || name.startsWith("net/neoforged/")
-                    || name.startsWith("com/velocitypowered/")) {
+                    || name.startsWith("com/velocitypowered/")
+                    || name.startsWith("com/google/inject/")
+                    || name.startsWith("net/kyori/")
+                    || name.startsWith("org/slf4j/")
+                    || name.startsWith("net/fabricmc/")
+                    || name.startsWith("org/bukkit/")
+                    || name.startsWith("io/papermc/")) {
                     throw GradleException("Compile-only stub or API leaked into universal JAR: $name")
                 }
 
                 if (name.endsWith(".class")) {
+                    if (!name.startsWith("com/github/ike2117/wireguard/")) {
+                        throw GradleException("Unexpected third-party or stub class in universal JAR: $name")
+                    }
                     zip.getInputStream(entry).use { input ->
                         val header = input.readNBytes(8)
                         require(header.size == 8) { "Truncated class file in JAR: $name" }

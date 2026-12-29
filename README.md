@@ -15,7 +15,7 @@ Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireG
 - **SHA-256 binary extraction & symlink hygiene:** Detects `linux-amd64`, `linux-arm64`, and `windows-amd64`, rejects symbolic links for `<configDir>/bin`, the extracted binary, and the `.sha256` sidecar, verifies SHA-256 against the embedded checksum before extraction and before every watchdog restart, and applies POSIX executable permissions.
 - **Immutable `0600` runtime config snapshot:** Every validated session generates a private (`0600` POSIX) `.wireproxy-runtime.conf` snapshot canonically from the validated fields (with any in-directory `WGConfig` inlined; source text is never copied) and re-verifies its SHA-256 before every watchdog launch, so runtime edits to `wireproxy.conf` cannot bypass client-only validation.
 - **Daemon watchdog, hardened log redaction & confirmed teardown:** Pipes stdout and stderr asynchronously on daemon threads prefixed with `[WireProxy]`, redacts known configured keys, sensitive key assignments, and `go-ini`/`wireproxy` parse errors that echo config text on a best-effort basis, restarts unexpected exits with exponential backoff (`3s`, `6s`, `15s`, resetting after 60s of stable uptime), and confirms child exit after `destroy()` → 3s grace → `destroyForcibly()` (refusing to report `STOPPED` or spawn overlapping children if termination fails).
-- **Threading & Folia compatibility:** Subprocess I/O, binary extraction, watchdog restarts, and lifecycle commands execute off Minecraft's main/region threads. On Paper/Folia, player command replies are dispatched back onto Folia's entity scheduler (or Bukkit's main scheduler on classic Bukkit/Spigot); on Fabric/Forge/NeoForge, Brigadier replies dispatch back to the server executor when resolvable, and otherwise go to the server log only.
+- **Threading & Folia compatibility:** Subprocess I/O, binary extraction, watchdog restarts, and lifecycle commands execute off Minecraft's main/region threads. On Paper/Folia, player command replies are dispatched back onto Folia's entity scheduler (or Bukkit's main scheduler on classic Bukkit/Spigot); on Fabric/Forge/NeoForge, Brigadier replies dispatch back to the server executor when resolvable, and otherwise go to the server log only; on Velocity, Adventure `Component` replies are delivered safely via `CommandSource#sendMessage`.
 - **Linux Landlock smoke test (`wireproxy v1.1.3`):** Verified on Linux kernel `6.12.122+deb13-amd64` with the `landlock` LSM active — both credentials-only configs and loopback `[TCPClientTunnel]` (`127.0.0.1`) / `[UDPProxyTunnel]` (`127.0.0.1`) bound and listened cleanly with zero Landlock errors. Note that `wireproxy` applies Linux Landlock sandboxing when supported; if a stricter container seccomp/Landlock policy blocks `ListenTCP` on another host, check `[WireProxy]` logs.
 
 ## Supported Platforms & Versions
@@ -26,7 +26,7 @@ Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireG
 | Forge | `mods/` | MC 1.18.2–1.21+ (Java 17+) | `config/wireguard-minecraft/wireproxy.conf` |
 | NeoForge | `mods/` | MC 1.20.2–1.21+ (Java 17+) | `config/wireguard-minecraft/wireproxy.conf` |
 | Bukkit / Spigot / Paper / Purpur / Folia | `plugins/` | MC 1.17–1.21+ (Java 17+) | `plugins/WireGuardMinecraft/wireproxy.conf` |
-| Velocity | `plugins/` | Velocity 3.x+ (Java 17+) | `plugins/wireguard-minecraft/wireproxy.conf` |
+| Velocity | `plugins/` | Velocity 3.x+ (Java 17+) | `plugins/wireguard_minecraft/wireproxy.conf` |
 
 Platform descriptors coexisting in the universal JAR:
 - `fabric.mod.json` (`environment: "server"`, `fabricloader >= 0.14.0`, `java >= 17`)
@@ -93,7 +93,7 @@ Any of the following environment variables override the corresponding values in 
 
 ## Admin & Console Commands
 
-Available to **server console** and **OPs** (`wireguard.admin` on Bukkit/Spigot/Paper/Folia and Velocity; OP level `>= 2` / MC 1.21.11+ `COMMANDS_GAMEMASTER` via reflective Brigadier on Fabric with Fabric API, Forge, and NeoForge). On Brigadier platforms, existing `/wireguard` or `/wg` commands owned by other mods/plugins (such as WorldGuard) are skipped rather than merged, and OP authorization is rechecked inside every execution callback.
+Available to **server console** and **OPs** (`wireguard.admin` on Bukkit/Spigot/Paper/Folia and Velocity; OP level `>= 2` / MC 1.21.11+ `COMMANDS_GAMEMASTER` via reflective Brigadier on Fabric with Fabric API, Forge, and NeoForge). On Brigadier platforms and Velocity, existing `/wireguard` or `/wg` commands owned by other mods/plugins (such as WorldGuard) are skipped rather than overwritten/merged, and authorization is rechecked inside every execution callback.
 
 - `/wireguard status` (alias `/wg status`) — live state (`RUNNING` explicitly indicates the `wireproxy` process is running, not a verified WireGuard handshake), PID, uptime, restart count, binary/config path, and last exit code/detail (never prints keys).
 - `/wireguard start` — start `wireproxy` if stopped/unconfigured (gracefully validates config).
