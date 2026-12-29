@@ -17,14 +17,15 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Velocity 3.x+ proxy plugin entrypoint.
+ * Velocity 3.1.0+ proxy plugin entrypoint.
  *
  * <p>All {@code wireproxy} subprocess operations, watchdog restarts, and log pipes execute strictly
  * on dedicated daemon threads. Metadata is provided via {@code velocity-plugin.json}.
  */
 public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
     static final String PLATFORM_NAME = "velocity";
-    static final Path DEFAULT_CONFIG_DIR = Path.of("plugins", "wireguard-minecraft");
+    /** Mirrors the {@code plugins/<plugin id>} directory Velocity injects via {@link DataDirectory}. */
+    static final Path DEFAULT_CONFIG_DIR = Path.of("plugins", "wireguard_minecraft");
     private static final Logger FALLBACK_LOGGER = Logger.getLogger("wireguard-minecraft-velocity");
 
     private final ProxyServer proxyServer;
@@ -122,8 +123,9 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
                 builder = commandManager.metaBuilder("wg");
             }
             CommandMeta meta = builder.plugin(this).build();
-            commandManager.register(meta, new VelocityWireGuardCommand(this.commandHandler, this.logger));
+            // Recorded first so shutdown also cleans up a registration that failed part-way.
             this.registeredCommandMeta = meta;
+            commandManager.register(meta, new VelocityWireGuardCommand(this.commandHandler, this.logger));
         } catch (Throwable t) {
             this.logger.error("Failed to register /wireguard command on Velocity.", t);
         }

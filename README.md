@@ -26,7 +26,7 @@ Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireG
 | Forge | `mods/` | MC 1.18.2–1.21+ (Java 17+) | `config/wireguard-minecraft/wireproxy.conf` |
 | NeoForge | `mods/` | MC 1.20.2–1.21+ (Java 17+) | `config/wireguard-minecraft/wireproxy.conf` |
 | Bukkit / Spigot / Paper / Purpur / Folia | `plugins/` | MC 1.17–1.21+ (Java 17+) | `plugins/WireGuardMinecraft/wireproxy.conf` |
-| Velocity | `plugins/` | Velocity 3.x+ (Java 17+) | `plugins/wireguard_minecraft/wireproxy.conf` |
+| Velocity | `plugins/` | Velocity 3.1.0+ (Java 17+) | `plugins/wireguard_minecraft/wireproxy.conf` |
 
 Platform descriptors coexisting in the universal JAR:
 - `fabric.mod.json` (`environment: "server"`, `fabricloader >= 0.14.0`, `java >= 17`)
@@ -95,6 +95,8 @@ Any of the following environment variables override the corresponding values in 
 
 Available to **server console** and **OPs** (`wireguard.admin` on Bukkit/Spigot/Paper/Folia and Velocity; OP level `>= 2` / MC 1.21.11+ `COMMANDS_GAMEMASTER` via reflective Brigadier on Fabric with Fabric API, Forge, and NeoForge). On Brigadier platforms and Velocity, existing `/wireguard` or `/wg` commands owned by other mods/plugins (such as WorldGuard) are skipped rather than overwritten/merged, and authorization is rechecked inside every execution callback.
 
+On Velocity, there is no OP concept: players need `wireguard.admin` from a permissions plugin such as LuckPerms installed **on the proxy**. The conflict check only sees commands registered on the proxy, and proxy commands take precedence over backend ones. For players holding `wireguard.admin` on the proxy, `/wireguard` and `/wg` therefore control the proxy's tunnel instead of reaching a backend plugin (such as WorldGuard's `/wg`, or this plugin on a backend). Use the backend console there, or an alias the proxy does not claim (such as `/worldguard`); players without the permission are unaffected.
+
 - `/wireguard status` (alias `/wg status`) — live state (`RUNNING` explicitly indicates the `wireproxy` process is running, not a verified WireGuard handshake), PID, uptime, restart count, binary/config path, and last exit code/detail (never prints keys).
 - `/wireguard start` — start `wireproxy` if stopped/unconfigured (gracefully validates config).
 - `/wireguard stop` — cleanly stop `wireproxy` without triggering watchdog auto-restart.
@@ -110,7 +112,7 @@ wireguard-minecraft/
 ├── forge/       # Forge @Mod reflection-safe adapter (MC 1.18.2–1.21+)
 ├── neoforge/    # NeoForge @Mod reflection-safe adapter (MC 1.20.2–1.21+)
 ├── bukkit/      # Unified Bukkit/Spigot/Paper/Purpur/Folia JavaPlugin adapter
-└── velocity/    # Velocity 3.x+ proxy adapter (velocity-plugin.json)
+└── velocity/    # Velocity 3.1.0+ proxy adapter (velocity-plugin.json)
 ```
 
 ## Build & Release Packaging

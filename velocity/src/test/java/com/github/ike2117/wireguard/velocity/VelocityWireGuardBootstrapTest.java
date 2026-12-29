@@ -123,7 +123,7 @@ class VelocityWireGuardBootstrapTest {
         );
 
         VelocityWireGuardBootstrap withNullDir = new VelocityWireGuardBootstrap(null, null, null);
-        assertEquals(Path.of("plugins", "wireguard-minecraft"), withNullDir.configDirectory());
+        assertEquals(Path.of("plugins", "wireguard_minecraft"), withNullDir.configDirectory());
         assertNotNull(withNullDir.logger());
     }
 
@@ -209,6 +209,40 @@ class VelocityWireGuardBootstrapTest {
         skipped.onProxyInitialize(new ProxyInitializeEvent());
         assertEquals(0, cmBothTaken.registerCalls);
         skipped.onProxyShutdown(new ProxyShutdownEvent());
+    }
+
+    @Test
+    void commandRegistrationFallsBackToWgWhenOnlyPrimaryIsTaken() {
+        FakeCommandManager cm = new FakeCommandManager();
+        cm.existingCommands.add("wireguard");
+        VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(
+            createProxyServerProxy(cm.proxy()), null, tempDir
+        );
+
+        bootstrap.onProxyInitialize(new ProxyInitializeEvent());
+        assertEquals(List.of("wg"), cm.registeredAliases);
+
+        bootstrap.onProxyShutdown(new ProxyShutdownEvent());
+        assertEquals(List.of("wg"), cm.unregisteredAliases);
+        assertEquals(Set.of("wireguard"), cm.existingCommands, "The other plugin's command must survive");
+    }
+
+    @Test
+    void failedCommandRegistrationIsNonFatalAndStillCleanedUpOnShutdown() {
+        FakeCommandManager cm = new FakeCommandManager();
+        cm.failAfterRegister = true;
+        VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(
+            createProxyServerProxy(cm.proxy()), null, tempDir
+        );
+
+        bootstrap.onProxyInitialize(new ProxyInitializeEvent());
+        assertNotNull(bootstrap.commandHandler());
+        assertEquals(Set.of("wireguard", "wg"), cm.existingCommands);
+
+        bootstrap.onProxyShutdown(new ProxyShutdownEvent());
+        assertEquals(WireProxyState.STOPPED, bootstrap.support().manager().state());
+        assertEquals(1, cm.unregisterMetaCalls);
+        assertEquals(Set.of(), cm.existingCommands);
     }
 
     @Test
@@ -437,6 +471,7 @@ class VelocityWireGuardBootstrapTest {
         Command registeredCommand;
         int registerCalls;
         int unregisterMetaCalls;
+        boolean failAfterRegister;
 
         CommandManager proxy() {
             return (CommandManager) Proxy.newProxyInstance(
@@ -461,6 +496,9 @@ class VelocityWireGuardBootstrapTest {
                             registeredAliases.addAll(meta.getAliases());
                             for (String a : meta.getAliases()) {
                                 existingCommands.add(a.toLowerCase());
+                            }
+                            if (failAfterRegister) {
+                                throw new IllegalStateException("registration failed");
                             }
                         }
                         yield null;
