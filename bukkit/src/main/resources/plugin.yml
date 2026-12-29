@@ -1,5 +1,5 @@
 name: WireGuardMinecraft
-version: 0.1.0-SNAPSHOT
+version: 0.1.0
 main: com.github.ike2117.wireguard.bukkit.BukkitWireGuardBootstrap
 api-version: '1.17'
 folia-supported: true
