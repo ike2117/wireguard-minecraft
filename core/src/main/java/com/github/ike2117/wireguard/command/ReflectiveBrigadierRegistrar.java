@@ -87,11 +87,11 @@ public final class ReflectiveBrigadierRegistrar {
             if ("run".equals(method.getName()) && args != null && args.length == 1) {
                 Object context = args[0];
                 Object source = context.getClass().getMethod("getSource").invoke(context);
+                Consumer<String> reply = createReply(source, logger);
                 if (!hasOperatorPermission(source)) {
-                    sendFeedbackSafe(source, "You do not have permission to manage WireGuard.", logger);
+                    reply.accept("You do not have permission to manage WireGuard.");
                     return 0;
                 }
-                Consumer<String> reply = message -> sendFeedbackSafe(source, message, logger);
                 handler.execute(new String[] { subcommand }, reply);
                 return 1;
             }
@@ -155,40 +155,61 @@ public final class ReflectiveBrigadierRegistrar {
         return false;
     }
 
-    private static void sendFeedbackSafe(Object source, String message, WireGuardLogger logger) {
-        Runnable deliver = () -> {
+    /**
+     * Creates the reply channel for one command invocation. Must be called on the server thread: it captures the
+     * server executor up front, because command sources are not thread-safe and replies may be sent from the async
+     * command worker. Replies go to the platform logger whenever they cannot be delivered on the calling thread.
+     */
+    private static Consumer<String> createReply(Object source, WireGuardLogger logger) {
+        Thread serverThread = Thread.currentThread();
+        Consumer<Runnable> serverExecutor = resolveServerExecutor(source);
+        if (serverExecutor == null) {
+            return logger::info;
+        }
+        return message -> {
+            Runnable deliver = () -> {
+                // A stopped Minecraft server runs tasks inline on the submitting thread.
+                if (Thread.currentThread() != serverThread) {
+                    logger.info(message);
+                    return;
+                }
+                try {
+                    sendFeedbackDirect(source, message, logger);
+                } catch (Throwable t) {
+                    logger.info(message);
+                }
+            };
             try {
-                sendFeedbackDirect(source, message, logger);
+                serverExecutor.accept(deliver);
             } catch (Throwable t) {
                 logger.info(message);
             }
         };
-        if (source != null && tryDispatchOnServerExecutor(source, deliver)) {
-            return;
-        }
-        // Command sources are not thread-safe, so never touch them from the async command worker.
-        logger.info(message);
     }
 
-    /**
-     * When running from an async command worker thread, schedules feedback back onto Minecraft's
-     * server executor if {@code source.getServer().execute(Runnable)} is resolvable.
-     */
-    private static boolean tryDispatchOnServerExecutor(Object source, Runnable task) {
+    /** Resolves {@code source.getServer().execute(Runnable)}, or returns {@code null} if it is unavailable. */
+    private static Consumer<Runnable> resolveServerExecutor(Object source) {
+        if (source == null) {
+            return null;
+        }
         for (String getter : new String[] { "getServer", "m_81377_", "method_9211" }) {
             try {
-                Method m = source.getClass().getMethod(getter);
-                Object server = m.invoke(source);
+                Object server = source.getClass().getMethod(getter).invoke(source);
                 if (server != null) {
                     Method execute = PublicReflection.findMethod(server.getClass(), "execute", Runnable.class);
-                    execute.invoke(server, task);
-                    return true;
+                    return task -> {
+                        try {
+                            execute.invoke(server, task);
+                        } catch (ReflectiveOperationException e) {
+                            throw new IllegalStateException("Server executor did not accept the task", e);
+                        }
+                    };
                 }
             } catch (Throwable ignored) {
                 // Try next mapping or fall back to the logger.
             }
         }
-        return false;
+        return null;
     }
 
     private static void sendFeedbackDirect(Object source, String message, WireGuardLogger logger) {

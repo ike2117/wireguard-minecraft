@@ -324,7 +324,7 @@ class WireProxyConfigManagerTest {
     @Test
     void confinesInlinesAndValidatesWgConfigInsideConfigDir() throws Exception {
         String conf = "WGConfig = wg0.conf\n[TCPClientTunnel]\nBindAddress = 127.0.0.1:25566\nTarget = 10.66.66.1:25565\n";
-        assertTrue(prepare(conf, Map.of()).unconfiguredReason().contains("not readable"));
+        assertTrue(prepare(conf, Map.of()).unconfiguredReason().contains("does not exist"));
 
         // Valid WGConfig inside configDir is inlined into the private snapshot
         Files.writeString(tempDir.resolve("wg0.conf"), validDevice(FAKE_PRIV_KEY, FAKE_PEER_PUB));
@@ -364,6 +364,30 @@ class WireProxyConfigManagerTest {
             }
         } finally {
             Files.deleteIfExists(outside);
+        }
+    }
+
+    @Test
+    void neverEchoesMisplacedSecretInWgConfigErrors() throws Exception {
+        String conf = "WGConfig = " + FAKE_PRIV_KEY + "\n";
+        Path file = tempDir.resolve(FAKE_PRIV_KEY);
+
+        assertRejected(conf, "does not exist");
+        assertRejected("WGConfig = /" + FAKE_PRIV_KEY + "\n", "relative path");
+        assertRejected("WGConfig = ../" + FAKE_PRIV_KEY + "\n", "escapes");
+        assertRejected("WGConfig = $" + FAKE_PRIV_KEY + "\n", "static relative");
+
+        Files.createDirectory(file);
+        assertRejected(conf, "not a readable regular file");
+        Files.delete(file);
+
+        Files.write(file, new byte[] { (byte) 0xFF });
+        assertRejected(conf, "UTF-8");
+        Files.delete(file);
+
+        if (HostPlatform.detect().isPosix()) {
+            Files.createSymbolicLink(file, tempDir.resolve("target.conf"));
+            assertRejected(conf, "symbolic link");
         }
     }
 

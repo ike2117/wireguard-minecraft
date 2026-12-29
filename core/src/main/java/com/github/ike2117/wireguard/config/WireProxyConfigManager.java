@@ -10,6 +10,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
@@ -184,7 +185,10 @@ public final class WireProxyConfigManager {
         return ClientConfig.from(sections, env);
     }
 
-    /** Reads a referenced WGConfig, which may contain nothing but [Interface] and [Peer] sections. */
+    /**
+     * Reads a referenced WGConfig, which may contain nothing but [Interface] and [Peer] sections. Errors never
+     * include the configured path, because the value may be a misplaced key.
+     */
     private static List<Section> loadDeviceSections(Path configDir, String wgConfig)
         throws IOException, ConfigIssueException {
         if (wgConfig.startsWith("$") || wgConfig.isBlank()) {
@@ -195,12 +199,21 @@ public final class WireProxyConfigManager {
         Path wgFile;
         try {
             wgFile = resolveConfinedWgConfig(configDir, wgConfig);
+        } catch (FileSystemException e) {
+            // Thrown by the JDK with the path as its message.
+            throw new ConfigIssueException("WGConfig file could not be resolved");
         } catch (IOException e) {
             throw new ConfigIssueException(e.getMessage());
         } catch (InvalidPathException e) {
             throw new ConfigIssueException("WGConfig is not a valid file path");
         }
-        List<Section> device = StrictIniParser.parse(readConfig(wgFile), "WGConfig file");
+        String content;
+        try {
+            content = readConfig(wgFile);
+        } catch (IOException e) {
+            throw new ConfigIssueException("WGConfig file could not be read as UTF-8 text");
+        }
+        List<Section> device = StrictIniParser.parse(content, "WGConfig file");
         if (!device.get(0).values().isEmpty()) {
             throw new ConfigIssueException("WGConfig file must not contain a nested WGConfig reference");
         }
@@ -237,15 +250,15 @@ public final class WireProxyConfigManager {
         for (Path part : relative) {
             walk = walk.resolve(part);
             if (Files.isSymbolicLink(walk)) {
-                throw new IOException("WGConfig must not traverse or target a symbolic link: " + wgConfigValue);
+                throw new IOException("WGConfig must not traverse or target a symbolic link");
             }
         }
 
         if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("WGConfig file is not readable: " + candidate.getFileName());
+            throw new IOException("WGConfig file does not exist or is not accessible");
         }
         if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(candidate)) {
-            throw new IOException("WGConfig file is not a readable regular file: " + candidate.getFileName());
+            throw new IOException("WGConfig file is not a readable regular file");
         }
         Path candidateReal = candidate.toRealPath();
         if (!candidateReal.startsWith(baseReal)) {

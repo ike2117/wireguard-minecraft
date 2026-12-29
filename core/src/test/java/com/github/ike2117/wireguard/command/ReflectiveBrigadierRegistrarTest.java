@@ -206,9 +206,10 @@ class ReflectiveBrigadierRegistrarTest {
         assertThrows(CommandSyntaxException.class, () -> dispatcher.execute("wireguard status", new MojangSource(0)));
     }
 
-    /** Source whose feedback method records the calling thread; {@code server} may be missing or broken. */
+    /** Source whose server getter and feedback method record the calling thread; {@code server} may be missing or broken. */
     public static final class FeedbackSource {
         final List<Thread> feedbackThreads = new CopyOnWriteArrayList<>();
+        final List<Thread> getServerThreads = new CopyOnWriteArrayList<>();
         private final Object server;
 
         FeedbackSource(Object server) {
@@ -220,6 +221,7 @@ class ReflectiveBrigadierRegistrarTest {
         }
 
         public Object getServer() {
+            getServerThreads.add(Thread.currentThread());
             return server;
         }
 
@@ -255,8 +257,8 @@ class ReflectiveBrigadierRegistrarTest {
         CommandDispatcher<Object> dispatcher = new CommandDispatcher<>();
         assertTrue(ReflectiveBrigadierRegistrar.register(dispatcher, handler, platform.logger()));
 
-        // No server, a server without execute(Runnable), and a server refusing the task.
-        for (Object server : new Object[] { null, new Object(), new RejectingServer() }) {
+        // No server, a server without execute(Runnable), a server refusing the task, and one running it on the worker.
+        for (Object server : new Object[] { null, new Object(), new RejectingServer(), new FakeServer() }) {
             infos.clear();
             FeedbackSource source = new FeedbackSource(server);
             dispatcher.execute("wireguard stop", source);
@@ -264,6 +266,7 @@ class ReflectiveBrigadierRegistrarTest {
                 worker.join(5000);
             }
             assertTrue(source.feedbackThreads.isEmpty(), "Source must not be touched off the server thread");
+            assertEquals(List.of(Thread.currentThread()), source.getServerThreads);
             assertFalse(infos.isEmpty());
         }
 
@@ -274,6 +277,7 @@ class ReflectiveBrigadierRegistrarTest {
         for (Thread worker : workers) {
             worker.join(5000);
         }
+        assertEquals(List.of(Thread.currentThread()), source.getServerThreads);
         assertTrue(source.feedbackThreads.isEmpty());
         assertFalse(server.queue.isEmpty());
         server.queue.forEach(Runnable::run);
