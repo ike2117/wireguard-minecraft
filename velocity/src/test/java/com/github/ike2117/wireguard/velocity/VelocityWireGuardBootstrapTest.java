@@ -307,6 +307,21 @@ class VelocityWireGuardBootstrapTest {
     }
 
     @Test
+    void shutdownStillUnregistersSecondAliasWhenFirstThrows() {
+        FakeCommandManager cm = new FakeCommandManager();
+        VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(
+            createProxyServerProxy(cm.proxy()), null, tempDir
+        );
+        bootstrap.onProxyInitialize(new ProxyInitializeEvent());
+        cm.unregisterFailureAlias = "wireguard";
+
+        bootstrap.onProxyShutdown(new ProxyShutdownEvent());
+        assertEquals(List.of("wg"), cm.unregisteredAliases);
+        assertEquals(Set.of("wireguard"), cm.commandNodes);
+        assertEquals(WireProxyState.STOPPED, bootstrap.support().manager().state());
+    }
+
+    @Test
     void authorizationFailsClosedAndAllowsConsoleAndPermissionedPlayers() {
         assertFalse(VelocityWireGuardCommand.isAuthorized(null));
 
@@ -554,6 +569,7 @@ class VelocityWireGuardBootstrapTest {
         Command registeredCommand;
         int registerCalls;
         RegisterFailure failure = RegisterFailure.NONE;
+        String unregisterFailureAlias;
 
         void registerForeign(String alias) {
             commandNodes.add(alias);
@@ -610,6 +626,9 @@ class VelocityWireGuardBootstrapTest {
         }
 
         private void unregister(String alias) {
+            if (alias.equals(unregisterFailureAlias)) {
+                throw new IllegalStateException("unregistration failed");
+            }
             unregisteredAliases.add(alias);
             commandNodes.remove(alias);
             commandMetas.remove(alias);

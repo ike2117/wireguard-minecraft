@@ -153,8 +153,16 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
                 return;
             }
             for (String alias : meta.getAliases()) {
-                if (commandManager.getCommandMeta(alias) == meta) {
-                    commandManager.unregister(alias);
+                // Isolated per alias so one failure does not prevent cleanup of the others.
+                try {
+                    // Best effort: Velocity has no atomic identity-based removal, so another plugin can
+                    // still replace the alias in the tiny window between this check and unregister().
+                    if (commandManager.getCommandMeta(alias) == meta) {
+                        commandManager.unregister(alias);
+                    }
+                } catch (Throwable t) {
+                    this.logger.warn("Failed to unregister /" + alias + " command on shutdown: "
+                        + t.getClass().getSimpleName());
                 }
             }
         } catch (Throwable t) {
