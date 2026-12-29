@@ -1,5 +1,7 @@
 package com.github.ike2117.wireguard.neoforge;
 
+import com.github.ike2117.wireguard.command.ReflectiveBrigadierRegistrar;
+import com.github.ike2117.wireguard.command.WireGuardCommandHandler;
 import com.github.ike2117.wireguard.platform.WireGuardBootstrapSupport;
 import com.github.ike2117.wireguard.platform.WireGuardLogger;
 import com.github.ike2117.wireguard.platform.WireGuardPlatform;
@@ -13,14 +15,15 @@ import net.neoforged.fml.common.Mod;
 
 /**
  * NeoForge mod entrypoint (MC 1.20.2–1.21+).
- * Uses reflection for FMLPaths and EventBus hooks so a single Java 17 bytecode build
- * survives across NeoForge versions with zero NMS dependencies.
+ * Uses reflection for FMLPaths, EventBus lifecycle hooks, and Brigadier command registration so
+ * a single Java 17 bytecode build survives across NeoForge versions with zero NMS dependencies.
  */
 @Mod("wireguard_minecraft")
 public final class NeoForgeWireGuardBootstrap implements WireGuardPlatform {
     private static final Logger LOGGER = Logger.getLogger("wireguard-minecraft-neoforge");
 
     private final WireGuardBootstrapSupport support = new WireGuardBootstrapSupport(this);
+    private final WireGuardCommandHandler commandHandler = new WireGuardCommandHandler(this, support);
 
     public NeoForgeWireGuardBootstrap() {
         if (!registerNeoForgeServerEvents()) {
@@ -30,6 +33,10 @@ public final class NeoForgeWireGuardBootstrap implements WireGuardPlatform {
 
     public WireGuardBootstrapSupport support() {
         return support;
+    }
+
+    public WireGuardCommandHandler commandHandler() {
+        return commandHandler;
     }
 
     @Override
@@ -80,7 +87,24 @@ public final class NeoForgeWireGuardBootstrap implements WireGuardPlatform {
             Class<?> stoppingClass = Class.forName("net.neoforged.neoforge.event.server.ServerStoppingEvent");
 
             registerTypedListener(eventBus, startingClass, event -> support.startFromConfig());
-            registerTypedListener(eventBus, stoppingClass, event -> support.stop());
+            registerTypedListener(eventBus, stoppingClass, event -> {
+                support.stop();
+                commandHandler.close();
+            });
+
+            try {
+                Class<?> registerCommandsClass = Class.forName("net.neoforged.neoforge.event.RegisterCommandsEvent");
+                registerTypedListener(eventBus, registerCommandsClass, event -> {
+                    try {
+                        Object dispatcher = event.getClass().getMethod("getDispatcher").invoke(event);
+                        ReflectiveBrigadierRegistrar.register(dispatcher, commandHandler, logger());
+                    } catch (Throwable ignored) {
+                        // Best-effort command registration.
+                    }
+                });
+            } catch (Throwable ignored) {
+                // Command registration event optional.
+            }
             return true;
         } catch (Throwable ignored) {
             return false;

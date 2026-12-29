@@ -1,3 +1,6 @@
+import java.io.File
+import java.net.URI
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 import org.gradle.jvm.tasks.Jar
 
@@ -8,6 +11,8 @@ plugins {
 val projectGroup = project.property("group").toString()
 val modVersion = project.property("mod_version").toString()
 val targetJavaVersion = project.property("target_java_version").toString().toInt()
+val wireproxyVersion = (project.findProperty("wireproxyVersion")?.toString() ?: "1.1.3").removePrefix("v")
+val bundleWireProxy = project.findProperty("bundleWireProxy")?.toString()?.toBoolean() ?: false
 
 allprojects {
     group = projectGroup
@@ -37,6 +42,107 @@ subprojects {
     }
 }
 
+val wireproxyDownloadDir = layout.buildDirectory.dir("wireproxy-downloads/$wireproxyVersion")
+val wireproxyResourcesDir = layout.buildDirectory.dir("wireproxy-resources")
+
+data class WireProxyTarget(
+    val platformDir: String,
+    val archiveName: String,
+    val binaryName: String,
+)
+
+val wireproxyTargets = listOf(
+    WireProxyTarget("linux-amd64", "wireproxy_linux_amd64.tar.gz", "wireproxy"),
+    WireProxyTarget("linux-arm64", "wireproxy_linux_arm64.tar.gz", "wireproxy"),
+    WireProxyTarget("windows-amd64", "wireproxy_windows_amd64.tar.gz", "wireproxy.exe"),
+)
+
+fun sha256Hex(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buf = ByteArray(8192)
+        while (true) {
+            val n = input.read(buf)
+            if (n == -1) break
+            digest.update(buf, 0, n)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+fun downloadFile(url: String, dest: File) {
+    dest.parentFile.mkdirs()
+    val conn = URI(url).toURL().openConnection()
+    conn.setRequestProperty("User-Agent", "wireguard-minecraft-gradle")
+    conn.getInputStream().use { input ->
+        dest.outputStream().use { output ->
+            input.copyTo(output)
+        }
+    }
+}
+
+val fetchWireProxyBinaries = tasks.register("fetchWireProxyBinaries") {
+    group = "build"
+    description = "Downloads official wireproxy v$wireproxyVersion release archives, verifies checksums, and stages /bin/<os>-<arch>/ resources."
+    outputs.dir(wireproxyResourcesDir)
+
+    doLast {
+        val baseUrl = "https://github.com/windtf/wireproxy/releases/download/v$wireproxyVersion"
+        val dlDir = wireproxyDownloadDir.get().asFile
+        val outBase = wireproxyResourcesDir.get().asFile
+        dlDir.mkdirs()
+        outBase.mkdirs()
+
+        val checksumsFile = File(dlDir, "checksums.txt")
+        if (!checksumsFile.exists()) {
+            logger.lifecycle("Downloading wireproxy v$wireproxyVersion checksums.txt...")
+            downloadFile("$baseUrl/checksums.txt", checksumsFile)
+        }
+
+        val expectedChecksums = checksumsFile.readLines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .associate { line ->
+                val parts = line.split(Regex("\\s+"), limit = 2)
+                require(parts.size == 2) { "Malformed checksums.txt line: $line" }
+                parts[1].trim() to parts[0].trim().lowercase()
+            }
+
+        for (target in wireproxyTargets) {
+            val archiveFile = File(dlDir, target.archiveName)
+            val expectedArchiveSha = expectedChecksums[target.archiveName]
+                ?: throw GradleException("Checksum missing for ${target.archiveName} in checksums.txt")
+
+            if (!archiveFile.exists() || sha256Hex(archiveFile) != expectedArchiveSha) {
+                logger.lifecycle("Downloading ${target.archiveName} (v$wireproxyVersion)...")
+                downloadFile("$baseUrl/${target.archiveName}", archiveFile)
+                val actualArchiveSha = sha256Hex(archiveFile)
+                if (actualArchiveSha != expectedArchiveSha) {
+                    archiveFile.delete()
+                    throw GradleException(
+                        "SHA-256 mismatch for ${target.archiveName}: expected $expectedArchiveSha, got $actualArchiveSha"
+                    )
+                }
+            }
+
+            val destDir = File(outBase, "bin/${target.platformDir}")
+            destDir.mkdirs()
+            val destBinary = File(destDir, target.binaryName)
+
+            val matched = tarTree(resources.gzip(archiveFile)).matching {
+                include("**/${target.binaryName}")
+                include(target.binaryName)
+            }.files.firstOrNull()
+                ?: throw GradleException("Binary '${target.binaryName}' not found inside ${target.archiveName}")
+
+            matched.copyTo(destBinary, overwrite = true)
+            val binSha = sha256Hex(destBinary)
+            File(destDir, "${target.binaryName}.sha256").writeText("$binSha  ${target.binaryName}\n")
+            logger.lifecycle("Staged bin/${target.platformDir}/${target.binaryName} (sha256=${binSha.take(12)}...)")
+        }
+    }
+}
+
 val platformModules = listOf(":core", ":fabric", ":forge", ":neoforge", ":bukkit")
 
 val universalJar = tasks.register<Jar>("universalJar") {
@@ -50,6 +156,11 @@ val universalJar = tasks.register<Jar>("universalJar") {
         val sub = project(modulePath)
         dependsOn(sub.tasks.named("classes"))
         from(sub.extensions.getByType<SourceSetContainer>().named("main").map { it.output })
+    }
+
+    if (bundleWireProxy) {
+        dependsOn(fetchWireProxyBinaries)
+        from(wireproxyResourcesDir)
     }
 
     manifest {
@@ -70,17 +181,29 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
         val jarFile = universalJar.get().archiveFile.get().asFile
         require(jarFile.exists()) { "Universal JAR not found: $jarFile" }
 
-        val requiredEntries = setOf(
+        val requiredEntries = mutableSetOf(
             "fabric.mod.json",
             "META-INF/mods.toml",
             "META-INF/neoforge.mods.toml",
             "plugin.yml",
-            "com/github/ike2117/wireguard/WireGuardClient.class",
+            "com/github/ike2117/wireguard/WireProxyManager.class",
+            "com/github/ike2117/wireguard/binary/BinaryExtractor.class",
+            "com/github/ike2117/wireguard/config/WireProxyConfigManager.class",
+            "com/github/ike2117/wireguard/command/WireGuardCommandHandler.class",
             "com/github/ike2117/wireguard/fabric/FabricWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/forge/ForgeWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/neoforge/NeoForgeWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/bukkit/BukkitWireGuardBootstrap.class",
         )
+        if (bundleWireProxy) {
+            requiredEntries.addAll(
+                listOf(
+                    "bin/linux-amd64/wireproxy",
+                    "bin/linux-arm64/wireproxy",
+                    "bin/windows-amd64/wireproxy.exe",
+                )
+            )
+        }
 
         val found = mutableSetOf<String>()
         ZipFile(jarFile).use { zip ->
@@ -115,7 +238,10 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
         if (missing.isNotEmpty()) {
             throw GradleException("Universal JAR is missing required entries: $missing")
         }
-        logger.lifecycle("Verified universal JAR (${jarFile.name}, ${jarFile.length()} bytes): all platforms & Java $targetJavaVersion bytecode OK.")
+        logger.lifecycle(
+            "Verified universal JAR (${jarFile.name}, ${jarFile.length()} bytes, bundleWireProxy=$bundleWireProxy): " +
+                "all platforms & Java $targetJavaVersion bytecode OK."
+        )
     }
 }
 
