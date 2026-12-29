@@ -11,12 +11,18 @@ A cross-platform **client-only userspace WireGuard (`wireproxy`) wrapper** for M
 Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireGuard Minecraft** manages the Go [`wireproxy`](https://github.com/windtf/wireproxy) binary (`wireguard-go` + gVisor userspace netstack) as a supervised child process:
 
 - **Zero privileged operations:** Never invokes `wg-quick`, `ip`, `iptables`, or `/dev/net/tun`. Works inside Pterodactyl, Docker, Kubernetes, and shared Minecraft hosts.
-- **Single universal polyglot JAR:** `build/libs/wireguard-minecraft-0.1.0-universal.jar` targets **Java 17 bytecode** (`options.release = 17`, compatible with Java 17/21/25 and MC **1.17–1.21+**) with zero NMS and zero runtime library dependencies.
+- **Single universal polyglot JAR:** `build/libs/wireguard-minecraft-0.2.0-universal.jar` targets **Java 17 bytecode** (`options.release = 17`, compatible with Java 17/21/25 and MC **1.17–1.21+**) with zero NMS and zero runtime library dependencies.
 - **SHA-256 binary extraction & symlink hygiene:** Detects `linux-amd64`, `linux-arm64`, and `windows-amd64`, rejects symbolic links for `<configDir>/bin`, the extracted binary, and the `.sha256` sidecar, verifies SHA-256 against the embedded checksum before extraction and before every watchdog restart, and applies POSIX executable permissions.
 - **Immutable `0600` runtime config snapshot:** Every validated session generates a private (`0600` POSIX) `.wireproxy-runtime.conf` snapshot canonically from the validated fields (with any in-directory `WGConfig` inlined; source text is never copied) and re-verifies its SHA-256 before every watchdog launch, so runtime edits to `wireproxy.conf` cannot bypass client-only validation.
 - **Daemon watchdog, hardened log redaction & confirmed teardown:** Pipes stdout and stderr asynchronously on daemon threads prefixed with `[WireProxy]`, redacts known configured keys, sensitive key assignments, and `go-ini`/`wireproxy` parse errors that echo config text on a best-effort basis, restarts unexpected exits with exponential backoff (`3s`, `6s`, `15s`, resetting after 60s of stable uptime), and confirms child exit after `destroy()` → 3s grace → `destroyForcibly()` (refusing to report `STOPPED` or spawn overlapping children if termination fails).
-- **Threading & Folia compatibility:** Subprocess I/O, binary extraction, watchdog restarts, and lifecycle commands execute off Minecraft's main/region threads. On Paper/Folia, player command replies are dispatched back onto Folia's entity scheduler (or Bukkit's main scheduler on classic Bukkit/Spigot); on Fabric/Forge/NeoForge, Brigadier replies dispatch back to the server executor when resolvable, and otherwise go to the server log only.
+- **Threading & Folia compatibility:** Subprocess I/O, binary extraction, watchdog restarts, and lifecycle commands execute off Minecraft's main/region threads. On Paper/Folia, player command replies are dispatched back onto Folia's entity scheduler (or Bukkit's main scheduler on classic Bukkit/Spigot); on Fabric/Forge/NeoForge, Brigadier replies dispatch back to the server executor when resolvable, and otherwise go to the server log only; on Velocity, Adventure `Component` replies are delivered safely via `CommandSource#sendMessage`.
 - **Linux Landlock smoke test (`wireproxy v1.1.3`):** Verified on Linux kernel `6.12.122+deb13-amd64` with the `landlock` LSM active — both credentials-only configs and loopback `[TCPClientTunnel]` (`127.0.0.1`) / `[UDPProxyTunnel]` (`127.0.0.1`) bound and listened cleanly with zero Landlock errors. Note that `wireproxy` applies Linux Landlock sandboxing when supported; if a stricter container seccomp/Landlock policy blocks `ListenTCP` on another host, check `[WireProxy]` logs.
+
+## Use Cases
+
+- **Join a hosted server or Velocity proxy to a private backend mesh.** On Pterodactyl, Docker, Kubernetes, or shared hosts without root or TUN access, give each backend its own `[TCPClientTunnel]` and point the proxy at the loopback address (e.g. `127.0.0.1:25566` in `velocity.toml`).
+- **Reach private services without exposing backend IPs.** Connect to a remote database or internal proxy through `[TCPClientTunnel]`, or a UDP service such as a voice chat server through `[UDPProxyTunnel]`.
+- **Keep tunnels strictly outbound.** Local software connects to a loopback `[TCPClientTunnel]` / `[UDPProxyTunnel]` listener, which forwards to one fixed target on the remote peer's side. Nothing is exposed to the mesh, and the host gets no general network route into it.
 
 ## Supported Platforms & Versions
 
@@ -26,12 +32,14 @@ Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireG
 | Forge | `mods/` | MC 1.18.2–1.21+ (Java 17+) | `config/wireguard-minecraft/wireproxy.conf` |
 | NeoForge | `mods/` | MC 1.20.2–1.21+ (Java 17+) | `config/wireguard-minecraft/wireproxy.conf` |
 | Bukkit / Spigot / Paper / Purpur / Folia | `plugins/` | MC 1.17–1.21+ (Java 17+) | `plugins/WireGuardMinecraft/wireproxy.conf` |
+| Velocity | `plugins/` | Velocity 3.1.0+ (plugin requires Java 17+, subject to the proxy's own Java requirements) | `plugins/wireguard_minecraft/wireproxy.conf` |
 
 Platform descriptors coexisting in the universal JAR:
 - `fabric.mod.json` (`environment: "server"`, `fabricloader >= 0.14.0`, `java >= 17`)
 - `META-INF/mods.toml` (`loaderVersion = [1,)`, `displayTest = IGNORE_ALL_VERSION`)
 - `META-INF/neoforge.mods.toml` (`loaderVersion = [1,)`)
 - `plugin.yml` (`api-version: '1.17'`, `folia-supported: true`)
+- `velocity-plugin.json` (`id: "wireguard_minecraft"`)
 
 On Forge and NeoForge, physical-side detection fails closed: the mod stays disabled if `FMLEnvironment` does not explicitly confirm `DEDICATED_SERVER` or if lifecycle hooks cannot be registered.
 
@@ -91,7 +99,13 @@ Any of the following environment variables override the corresponding values in 
 
 ## Admin & Console Commands
 
-Available to **server console** and **OPs** (`wireguard.admin` on Bukkit/Spigot/Paper/Folia; OP level `>= 2` / MC 1.21.11+ `COMMANDS_GAMEMASTER` via reflective Brigadier on Fabric with Fabric API, Forge, and NeoForge). On Brigadier platforms, existing `/wireguard` or `/wg` commands owned by other mods/plugins (such as WorldGuard) are skipped rather than merged, and OP authorization is rechecked inside every execution callback.
+Available to **server console** and **OPs** (`wireguard.admin` on Bukkit/Spigot/Paper/Folia and Velocity; OP level `>= 2` / MC 1.21.11+ `COMMANDS_GAMEMASTER` via reflective Brigadier on Fabric with Fabric API, Forge, and NeoForge). On Brigadier platforms and Velocity, existing `/wireguard` or `/wg` commands owned by other mods/plugins (such as WorldGuard) are skipped rather than overwritten/merged (best-effort on Velocity, see below), and authorization is rechecked inside every execution callback.
+
+On Velocity, there is no OP concept: players need `wireguard.admin` from a permissions plugin such as LuckPerms installed **on the proxy**. The conflict check only sees commands already registered on the proxy and is best-effort: Velocity has no atomic register-if-absent operation, so a plugin registering the same alias at the same time or later can still conflict.
+
+Proxy commands take precedence over backend ones. For players holding `wireguard.admin` on the proxy, `/wireguard` and `/wg` therefore control the proxy's tunnel instead of reaching a backend plugin (such as WorldGuard's `/wg`, or this plugin on a backend). Use the backend console there, or an alias the proxy does not claim (such as `/worldguard`).
+
+For players without the permission, `/wireguard` and `/wg` are still forwarded to the backend when executed. Tab completion is different: Velocity builds from before [May 2024](https://github.com/PaperMC/Velocity/commit/42d42883341c240b4ecf059707429c8aaa8d17cf) can consume completion requests for any alias registered on the proxy regardless of permission, so these players may lose backend argument completion for `/wg`.
 
 - `/wireguard status` (alias `/wg status`) — live state (`RUNNING` explicitly indicates the `wireproxy` process is running, not a verified WireGuard handshake), PID, uptime, restart count, binary/config path, and last exit code/detail (never prints keys).
 - `/wireguard start` — start `wireproxy` if stopped/unconfigured (gracefully validates config).
@@ -107,7 +121,8 @@ wireguard-minecraft/
 ├── fabric/      # Fabric & Quilt DedicatedServerModInitializer adapter
 ├── forge/       # Forge @Mod reflection-safe adapter (MC 1.18.2–1.21+)
 ├── neoforge/    # NeoForge @Mod reflection-safe adapter (MC 1.20.2–1.21+)
-└── bukkit/      # Unified Bukkit/Spigot/Paper/Purpur/Folia JavaPlugin adapter
+├── bukkit/      # Unified Bukkit/Spigot/Paper/Purpur/Folia JavaPlugin adapter
+└── velocity/    # Velocity 3.1.0+ proxy adapter (velocity-plugin.json)
 ```
 
 ## Build & Release Packaging
@@ -116,7 +131,7 @@ wireguard-minecraft/
 ```bash
 ./gradlew build
 ```
-Produces `build/libs/wireguard-minecraft-0.1.0-universal.jar` without downloading `wireproxy` archives (ideal for local dev & CI, or when using `WIREPROXY_BIN`).
+Produces `build/libs/wireguard-minecraft-0.2.0-universal.jar` without downloading `wireproxy` archives (ideal for local dev & CI, or when using `WIREPROXY_BIN`).
 
 ### Release Build with Bundled `wireproxy` Binaries
 ```bash
