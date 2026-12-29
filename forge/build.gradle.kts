@@ -1,4 +1,11 @@
+// Minimal compile-only Forge @Mod annotation stub kept strictly outside the packaged JAR.
+val forgeStub = sourceSets.create("forgeStub")
+
 dependencies {
     api(project(":core"))
-    // TODO: Apply ForgeGradle and pin minecraft/forge versions.
+    compileOnly(forgeStub.output)
+}
+
+tasks.named("compileJava") {
+    dependsOn(tasks.named("compileForgeStubJava"))
 }

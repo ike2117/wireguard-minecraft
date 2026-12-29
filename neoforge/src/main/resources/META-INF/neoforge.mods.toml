@@ -1,12 +1,12 @@
 modLoader="javafml"
-loaderVersion="[4,)"
+loaderVersion="[1,)"
 license="All Rights Reserved"
 
 [[mods]]
 modId="wireguard_minecraft"
-version="0.1.0-SNAPSHOT"
+version="0.1.0"
 displayName="WireGuard Minecraft"
 description='''
-Userspace WireGuard client for Minecraft servers.
+Cross-platform userspace WireGuard client for Minecraft servers.
 '''
 authors="ike2117"

@@ -1,7 +1,17 @@
 name: WireGuardMinecraft
-version: 0.1.0-SNAPSHOT
+version: 0.1.0
 main: com.github.ike2117.wireguard.bukkit.BukkitWireGuardBootstrap
-api-version: '1.21'
+api-version: '1.17'
 folia-supported: true
 author: ike2117
-description: Userspace WireGuard client for Bukkit, Spigot, Paper, and Folia servers.
+description: Cross-platform userspace WireGuard (wireproxy) wrapper for Bukkit, Spigot, Paper, and Folia servers.
+commands:
+  wireguard:
+    description: Control and monitor the managed wireproxy tunnel.
+    usage: /<command> <start|stop|restart|status|reload>
+    aliases: [wg]
+    permission: wireguard.admin
+permissions:
+  wireguard.admin:
+    description: Allows starting, stopping, restarting, reloading, and inspecting WireGuard status.
+    default: op
