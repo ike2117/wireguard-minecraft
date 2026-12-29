@@ -46,15 +46,32 @@ public final class WireProxyManager implements AutoCloseable {
     public static final Duration DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration FORCIBLE_SHUTDOWN_TIMEOUT = Duration.ofSeconds(2);
 
-    /** Matches sensitive key assignments echoed in logs or config parse failures. */
+    /** Matches sensitive key assignments echoed in logs or config parse failures, even with a quoted key name. */
     private static final Pattern SENSITIVE_ASSIGNMENT = Pattern.compile(
-        "(?i)\\b(PrivateKey|PresharedKey)\\s*[:=].*"
+        "(?is)\\b(PrivateKey|PresharedKey)[\\s\\p{Z}\"'`]*[:=].*"
     );
 
-    /** Matches wireproxy / go-ini parser error prefixes that echo raw offending config lines or key material. */
+    /**
+     * Matches every go-ini v1.67.0 and wireproxy v1.1.3 parser error that echoes configuration text.
+     * Everything after the phrase is dropped, since the echoed text may itself contain quotes or colons.
+     * The last line holds phrases of other versions, kept as defense in depth.
+     */
     private static final Pattern SECRET_ECHO = Pattern.compile(
-        "(?i)(invalid base64 string:\\s*|key should be 32 bytes:\\s*|key-value delimiter not found:\\s*"
-            + "|unclosed section:\\s*|invalid section name:\\s*|cannot parse line:\\s*).*"
+        "(?is)(key-value delimiter not found|empty key name|missing closing key quote|unclosed section"
+            + "|invalid base64 string|key should be 32 bytes|references unset environment variable"
+            + "|unclosed quote|delimiter '[^']*' not found|section name not found|empty section name"
+            + "|invalid section name|cannot parse line)[\\s:]*\\S.*"
+    );
+
+    /** Matches errors that echo a quoted or parenthesized value: go-ini lookups, strconv, net and net/netip. */
+    private static final Pattern QUOTED_ECHO = Pattern.compile(
+        "(?is)\\b(parsing|ParseAddr|ParsePrefix|ParseAddrPort|section|key)[\\s(]*\".*"
+    );
+
+    /** Matches Go's {@code net.AddrError}, whose echoed address precedes the description. */
+    private static final Pattern ADDRESS_ECHO = Pattern.compile(
+        "(?is)\\baddress .*: (missing port in address|too many colons in address|missing ']' in address"
+            + "|unexpected '\\[' in address|unexpected ']' in address)"
     );
 
     private final WireGuardPlatform platform;
@@ -357,7 +374,13 @@ public final class WireProxyManager implements AutoCloseable {
         String customBin = env.get(ENV_WIREPROXY_BIN);
         if (customBin != null && !customBin.isBlank()) {
             Path override = Path.of(customBin.trim());
-            if (!Files.isRegularFile(override)) {
+            if (Files.isSymbolicLink(override)) {
+                throw new IOException(
+                    ENV_WIREPROXY_BIN + " must not be a symbolic link; set it to the real path of the binary: "
+                        + override.toAbsolutePath()
+                );
+            }
+            if (!Files.isRegularFile(override, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException(
                     ENV_WIREPROXY_BIN + " points to missing file: " + override.toAbsolutePath()
                 );
@@ -627,7 +650,9 @@ public final class WireProxyManager implements AutoCloseable {
             }
         }
         sanitized = SENSITIVE_ASSIGNMENT.matcher(sanitized).replaceAll("$1 = [REDACTED]");
-        sanitized = SECRET_ECHO.matcher(sanitized).replaceFirst("$1[REDACTED]");
+        sanitized = SECRET_ECHO.matcher(sanitized).replaceFirst("$1: [REDACTED]");
+        sanitized = QUOTED_ECHO.matcher(sanitized).replaceFirst("$1 [REDACTED]");
+        sanitized = ADDRESS_ECHO.matcher(sanitized).replaceFirst("address [REDACTED]: $1");
         return sanitized;
     }
 

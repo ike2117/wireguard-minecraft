@@ -16,7 +16,10 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -201,5 +204,80 @@ class ReflectiveBrigadierRegistrarTest {
         // /wireguard must still be registered and properly gated
         assertEquals(1, dispatcher.execute("wireguard status", new MojangSource(2)));
         assertThrows(CommandSyntaxException.class, () -> dispatcher.execute("wireguard status", new MojangSource(0)));
+    }
+
+    /** Source whose feedback method records the calling thread; {@code server} may be missing or broken. */
+    public static final class FeedbackSource {
+        final List<Thread> feedbackThreads = new CopyOnWriteArrayList<>();
+        private final Object server;
+
+        FeedbackSource(Object server) {
+            this.server = server;
+        }
+
+        public boolean hasPermission(int required) {
+            return true;
+        }
+
+        public Object getServer() {
+            return server;
+        }
+
+        public void sendSuccess(Supplier<?> message, boolean broadcast) {
+            feedbackThreads.add(Thread.currentThread());
+        }
+    }
+
+    public static final class RejectingServer {
+        public void execute(Runnable task) {
+            throw new RejectedExecutionException("server stopped");
+        }
+    }
+
+    public static final class QueueingServer {
+        final List<Runnable> queue = new CopyOnWriteArrayList<>();
+
+        public void execute(Runnable task) {
+            queue.add(task);
+        }
+    }
+
+    @Test
+    void repliesThroughLoggerWhenServerExecutorIsUnavailable() throws Exception {
+        List<String> infos = new CopyOnWriteArrayList<>();
+        WireGuardPlatform platform = testPlatform(infos, new CopyOnWriteArrayList<>());
+        List<Thread> workers = new ArrayList<>();
+        WireGuardCommandHandler handler = new WireGuardCommandHandler(platform, new WireProxyManager(platform), task -> {
+            Thread worker = new Thread(task, "async-worker");
+            workers.add(worker);
+            worker.start();
+        });
+        CommandDispatcher<Object> dispatcher = new CommandDispatcher<>();
+        assertTrue(ReflectiveBrigadierRegistrar.register(dispatcher, handler, platform.logger()));
+
+        // No server, a server without execute(Runnable), and a server refusing the task.
+        for (Object server : new Object[] { null, new Object(), new RejectingServer() }) {
+            infos.clear();
+            FeedbackSource source = new FeedbackSource(server);
+            dispatcher.execute("wireguard stop", source);
+            for (Thread worker : workers) {
+                worker.join(5000);
+            }
+            assertTrue(source.feedbackThreads.isEmpty(), "Source must not be touched off the server thread");
+            assertFalse(infos.isEmpty());
+        }
+
+        // Control: the same source does receive feedback once the server thread runs the task.
+        QueueingServer server = new QueueingServer();
+        FeedbackSource source = new FeedbackSource(server);
+        dispatcher.execute("wireguard stop", source);
+        for (Thread worker : workers) {
+            worker.join(5000);
+        }
+        assertTrue(source.feedbackThreads.isEmpty());
+        assertFalse(server.queue.isEmpty());
+        server.queue.forEach(Runnable::run);
+        assertTrue(source.feedbackThreads.stream().allMatch(Thread.currentThread()::equals));
+        assertEquals(server.queue.size(), source.feedbackThreads.size());
     }
 }

@@ -13,9 +13,9 @@ Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireG
 - **Zero privileged operations:** Never invokes `wg-quick`, `ip`, `iptables`, or `/dev/net/tun`. Works inside Pterodactyl, Docker, Kubernetes, and shared Minecraft hosts.
 - **Single universal polyglot JAR:** `build/libs/wireguard-minecraft-0.1.0-SNAPSHOT-universal.jar` targets **Java 17 bytecode** (`options.release = 17`, compatible with Java 17/21/25 and MC **1.17–1.21+**) with zero NMS and zero runtime library dependencies.
 - **SHA-256 binary extraction & symlink hygiene:** Detects `linux-amd64`, `linux-arm64`, and `windows-amd64`, rejects symbolic links for `<configDir>/bin`, the extracted binary, and the `.sha256` sidecar, verifies SHA-256 against the embedded checksum before extraction and before every watchdog restart, and applies POSIX executable permissions.
-- **Immutable `0600` runtime config snapshot:** Every validated session writes a private (`0600` POSIX) `.wireproxy-runtime.conf` snapshot (with any in-directory `WGConfig` inlined) and re-verifies its SHA-256 before every watchdog launch, so runtime edits to `wireproxy.conf` cannot bypass client-only validation.
-- **Daemon watchdog, hardened log redaction & confirmed teardown:** Pipes stdout and stderr asynchronously on daemon threads prefixed with `[WireProxy]`, redacts known configured keys, sensitive key assignments, and raw `go-ini` parse-error echoes on a best-effort basis, restarts unexpected exits with exponential backoff (`3s`, `6s`, `15s`, resetting after 60s of stable uptime), and confirms child exit after `destroy()` → 3s grace → `destroyForcibly()` (refusing to report `STOPPED` or spawn overlapping children if termination fails).
-- **Threading & Folia compatibility:** Subprocess I/O, binary extraction, watchdog restarts, and lifecycle commands execute off Minecraft's main/region threads. On Paper/Folia, player command replies are dispatched back onto Folia's entity scheduler (or Bukkit's main scheduler on classic Bukkit/Spigot); on Fabric/Forge/NeoForge, Brigadier replies dispatch back to the server executor when resolvable, with logger fallback.
+- **Immutable `0600` runtime config snapshot:** Every validated session generates a private (`0600` POSIX) `.wireproxy-runtime.conf` snapshot canonically from the validated fields (with any in-directory `WGConfig` inlined; source text is never copied) and re-verifies its SHA-256 before every watchdog launch, so runtime edits to `wireproxy.conf` cannot bypass client-only validation.
+- **Daemon watchdog, hardened log redaction & confirmed teardown:** Pipes stdout and stderr asynchronously on daemon threads prefixed with `[WireProxy]`, redacts known configured keys, sensitive key assignments, and `go-ini`/`wireproxy` parse errors that echo config text on a best-effort basis, restarts unexpected exits with exponential backoff (`3s`, `6s`, `15s`, resetting after 60s of stable uptime), and confirms child exit after `destroy()` → 3s grace → `destroyForcibly()` (refusing to report `STOPPED` or spawn overlapping children if termination fails).
+- **Threading & Folia compatibility:** Subprocess I/O, binary extraction, watchdog restarts, and lifecycle commands execute off Minecraft's main/region threads. On Paper/Folia, player command replies are dispatched back onto Folia's entity scheduler (or Bukkit's main scheduler on classic Bukkit/Spigot); on Fabric/Forge/NeoForge, Brigadier replies dispatch back to the server executor when resolvable, and otherwise go to the server log only.
 - **Linux Landlock smoke test (`wireproxy v1.1.3`):** Verified on Linux kernel `6.12.122+deb13-amd64` with the `landlock` LSM active — both credentials-only configs and loopback `[TCPClientTunnel]` (`127.0.0.1`) / `[UDPProxyTunnel]` (`127.0.0.1`) bound and listened cleanly with zero Landlock errors. Note that `wireproxy` applies Linux Landlock sandboxing when supported; if a stricter container seccomp/Landlock policy blocks `ListenTCP` on another host, check `[WireProxy]` logs.
 
 ## Supported Platforms & Versions
@@ -40,10 +40,12 @@ On Forge and NeoForge, physical-side detection fails closed: the mod stays disab
 On first boot, a client-only default `wireproxy.conf` is generated in the platform config directory. If placeholder keys, missing/example endpoints, disallowed sections, or non-loopback binds are detected, the wrapper logs a clear warning and **halts tunnel startup gracefully without crashing the server**.
 
 Allowed sections: `[Interface]`, `[Peer]`, `[TCPClientTunnel]`, and `[UDPProxyTunnel]`.
-- `[Interface] ListenPort` is rejected (client-only uses an ephemeral UDP port); `MTU` (if set) must be `576–65535`.
-- `[Peer] Endpoint` is required (`host:port` or `[ipv6]:port`); `PersistentKeepalive` (if set) must be `0–65535`.
-- `[TCPClientTunnel]` and `[UDPProxyTunnel]` require a **numeric loopback** `BindAddress` (`127.0.0.0/8` or `[::1]`, port `1–65535`) and a **numeric** `Target` (`IPv4:port` or `[IPv6]:port`).
-- Optional top-level `WGConfig` must be a non-symlink relative path strictly inside `<configDir>` containing only `[Interface]` and `[Peer]` sections; its contents are validated and inlined into the private runtime snapshot.
+- `[Interface]` accepts `PrivateKey`, `Address`, `DNS`, and `MTU` (`576–65535`). `ListenPort` (client-only uses an ephemeral UDP port) and shell hooks (`PreUp`, `PostUp`, `PreDown`, `PostDown`) are rejected.
+- `[Peer]` accepts `PublicKey`, `PresharedKey`, `Endpoint` (required; `hostname:port`, `IPv4:port`, or `[IPv6]:port`), `AllowedIPs`, and `PersistentKeepalive` (`0–65535`).
+- `[TCPClientTunnel]` and `[UDPProxyTunnel]` require a **numeric loopback** `BindAddress` (`127.0.0.0/8` or `[::1]`, port `1–65535`) and a **numeric** `Target` (`IPv4:port` or `[IPv6]:port`). `[UDPProxyTunnel]` also accepts `InactivityTimeout` (seconds).
+- Optional top-level `WGConfig` must be a non-symlink relative path strictly inside `<configDir>` containing only `[Interface]` and `[Peer]` sections; its contents are validated and inlined into the private runtime snapshot. It cannot be nested or combined with `[Interface]`/`[Peer]` sections in `wireproxy.conf`.
+- Syntax is deliberately stricter than `wireproxy`'s own parser. Unknown directives, repeated directives within a section (use one comma-separated list), quoted directive names, non-ASCII characters outside comments, line continuations, inline comments without a preceding space, and numbers or IPv4 octets with leading zeros are rejected. Errors name the line, never its content.
+- `$VAR` references are only expanded in `PrivateKey` and `PublicKey`; use the `WG_*` variables below for other fields.
 
 ```ini
 [Interface]
@@ -85,7 +87,7 @@ Any of the following environment variables override the corresponding values in 
 | `WG_KEEPALIVE` | `[Peer]` `PersistentKeepalive` (`0–65535`) |
 | `WG_BIND_ADDRESS` | First existing client tunnel `BindAddress` (or creates a validated loopback `[TCPClientTunnel]` when paired with `WG_TARGET`); must be numeric loopback (`127.0.0.0/8` or `[::1]`) |
 | `WG_TARGET` | First existing client tunnel `Target` (numeric `IP:port`) |
-| `WIREPROXY_BIN` | Optional path to a pre-installed executable `wireproxy` binary (checked for regular file & POSIX executable bit before launch) |
+| `WIREPROXY_BIN` | Optional path to a pre-installed executable `wireproxy` binary (must be a regular file, not a symbolic link, with the POSIX executable bit; see [trust boundary](#filesystem-trust-boundary)) |
 
 ## Admin & Console Commands
 
@@ -127,3 +129,12 @@ The `fetchWireProxyBinaries` task downloads official `wireproxy` release archive
 ## Security Note
 
 Never commit WireGuard private keys, preshared keys, or live configs (`*.conf`, `*.key`, `*.psk` are gitignored).
+
+### Filesystem Trust Boundary
+
+The wrapper trusts the OS user that runs the Minecraft server, and everything that user (including any other plugin or mod in the same JVM) can write. The checks below catch mistakes and links planted by *other* users, not a hostile process running as the same user:
+
+- `wireproxy.conf`, a referenced `WGConfig`, the runtime snapshot, and the extracted binary must not be symbolic links. Config files are also opened with no-follow semantics, so a link swapped in after the check is refused. Snapshots are written to a new `0600` file and moved into place, never written through an existing path.
+- No-follow only covers the last path component. The config directory and its parents may be symbolic links, and must not be writable by untrusted users.
+- The snapshot and binary are verified right before each launch, but `wireproxy` is started by path. A process with the same user's privileges could still replace a file between verification and launch.
+- `WIREPROXY_BIN` is trusted as configured: it is **not** checksum-verified. The path itself must not be a symbolic link (set it to the output of `readlink -f`, e.g. for Homebrew or Nix installs); symbolic links in parent directories are followed.

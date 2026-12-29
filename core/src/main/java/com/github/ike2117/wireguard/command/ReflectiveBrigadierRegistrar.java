@@ -166,7 +166,8 @@ public final class ReflectiveBrigadierRegistrar {
         if (source != null && tryDispatchOnServerExecutor(source, deliver)) {
             return;
         }
-        deliver.run();
+        // Command sources are not thread-safe, so never touch them from the async command worker.
+        logger.info(message);
     }
 
     /**
@@ -184,7 +185,7 @@ public final class ReflectiveBrigadierRegistrar {
                     return true;
                 }
             } catch (Throwable ignored) {
-                // Try next mapping or fall back to direct delivery.
+                // Try next mapping or fall back to the logger.
             }
         }
         return false;

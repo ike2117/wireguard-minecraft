@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -337,6 +338,66 @@ class WireProxyManagerTest {
             assertFalse(allLogs.contains("arbitrary-leaked-token"), allLogs);
             assertFalse(allLogs.contains("another-leaked-token"), allLogs);
             assertTrue(logger.warns.contains("[WireProxy] 2026/01/01 00:00:00 invalid base64 string: [REDACTED]"));
+        }
+    }
+
+    @Test
+    void redactsEveryGoIniAndWireProxyErrorThatEchoesConfigText() {
+        // Synthetic, malformed credentials that the exact-match redaction set cannot know about.
+        String secret = "c3ludGhldGlj\"LWxl\u2028YWtlZA==";
+        String[] messages = {
+            "key-value delimiter not found: %s",
+            "empty key name: = %s",
+            "missing closing key quote: \"%s",
+            "missing closing key quote from \"`%s\" to \"%s\"",
+            "unclosed section: [%s",
+            "section \"%s\" does not exist",
+            "error when getting key of section \"%s\": key \"%s\" not exists",
+            "strconv.ParseInt: parsing \"%s\": invalid syntax",
+            "invalid base64 string: %s",
+            "key should be 32 bytes: %s",
+            "PrivateKey references unset environment variable $%s",
+            "ParseAddr(\"%s\"): unable to parse IP",
+            "netip.ParsePrefix(\"%s\"): no '/'",
+            "address %s: missing port in address",
+            "address %s: too many colons in address",
+            "\"PrivateKey\" = %s",
+            "PresharedKey\u00a0: %s",
+            "unclosed quote: %s",
+            "delimiter '=' not found: %s",
+            "section name not found: %s",
+            "empty section name: %s"
+        };
+        for (String message : messages) {
+            String line = "[WireProxy] 2026/01/01 00:00:00 " + message.replace("%s", secret);
+            String redacted = WireProxyManager.redactLogLine(line, Set.of());
+            for (String part : secret.split("[\"\u2028]")) {
+                assertFalse(redacted.contains(part), redacted);
+            }
+            assertTrue(redacted.startsWith("[WireProxy] 2026/01/01 00:00:00 "), redacted);
+            assertTrue(redacted.contains("[REDACTED]"), redacted);
+        }
+        for (String harmless : new String[] {
+            "empty section name",
+            "error creating new key: empty key name",
+            "DEBUG: peer(abcd) - Sending handshake initiation",
+            "lookup vpn.test: no such host",
+            "listen tcp 127.0.0.1:25566: bind: address already in use"
+        }) {
+            assertEquals(harmless, WireProxyManager.redactLogLine(harmless, Set.of()));
+        }
+    }
+
+    @Test
+    void rejectsSymlinkedWireProxyBin() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX symlinks");
+        Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), VALID_CONF, StandardCharsets.UTF_8);
+        Path link = Files.createSymbolicLink(tempDir.resolve("wireproxy-link"), Path.of("/bin/sh").toRealPath());
+        Map<String, String> env = Map.of(WireProxyManager.ENV_WIREPROXY_BIN, link.toString());
+        try (WireProxyManager manager = scriptManager("unused", new RecordingLogger(), env, Duration.ofSeconds(1))) {
+            manager.start();
+            assertEquals(WireProxyState.FAILED, manager.state());
+            assertTrue(manager.status().detailMessage().contains("symbolic link"), manager.status().detailMessage());
         }
     }
 
