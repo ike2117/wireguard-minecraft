@@ -155,11 +155,11 @@ val fetchWireProxyBinaries = tasks.register("fetchWireProxyBinaries") {
     }
 }
 
-val platformModules = listOf(":core", ":fabric", ":forge", ":neoforge", ":bukkit")
+val platformModules = listOf(":core", ":fabric", ":forge", ":neoforge", ":bukkit", ":velocity")
 
 val universalJar = tasks.register<Jar>("universalJar") {
     group = "build"
-    description = "Assembles a single universal JAR compatible with Fabric, Quilt, Forge, NeoForge, and Bukkit/Spigot/Paper/Folia."
+    description = "Assembles a single universal JAR compatible with Fabric, Quilt, Forge, NeoForge, Bukkit/Spigot/Paper/Folia, and Velocity."
     archiveBaseName.set("wireguard-minecraft")
     archiveClassifier.set("universal")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
@@ -198,6 +198,7 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
             "META-INF/mods.toml",
             "META-INF/neoforge.mods.toml",
             "plugin.yml",
+            "velocity-plugin.json",
             "com/github/ike2117/wireguard/WireProxyManager.class",
             "com/github/ike2117/wireguard/binary/BinaryExtractor.class",
             "com/github/ike2117/wireguard/config/WireProxyConfigManager.class",
@@ -206,6 +207,8 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
             "com/github/ike2117/wireguard/forge/ForgeWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/neoforge/NeoForgeWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/bukkit/BukkitWireGuardBootstrap.class",
+            "com/github/ike2117/wireguard/velocity/VelocityWireGuardBootstrap.class",
+            "com/github/ike2117/wireguard/velocity/VelocityWireGuardCommand.class",
         )
         val bundledBinaries = listOf(
             "bin/linux-amd64/wireproxy",
@@ -227,8 +230,10 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
                 val name = entry.name
                 found.add(name)
 
-                if (name.startsWith("net/minecraftforge/") || name.startsWith("net/neoforged/")) {
-                    throw GradleException("Compile-only stub leaked into universal JAR: $name")
+                if (name.startsWith("net/minecraftforge/")
+                    || name.startsWith("net/neoforged/")
+                    || name.startsWith("com/velocitypowered/")) {
+                    throw GradleException("Compile-only stub or API leaked into universal JAR: $name")
                 }
 
                 if (name.endsWith(".class")) {

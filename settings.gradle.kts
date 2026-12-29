@@ -17,4 +17,5 @@ include(
     "forge",
     "neoforge",
     "bukkit",
+    "velocity",
 )

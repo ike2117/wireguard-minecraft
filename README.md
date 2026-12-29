@@ -26,12 +26,14 @@ Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireG
 | Forge | `mods/` | MC 1.18.2–1.21+ (Java 17+) | `config/wireguard-minecraft/wireproxy.conf` |
 | NeoForge | `mods/` | MC 1.20.2–1.21+ (Java 17+) | `config/wireguard-minecraft/wireproxy.conf` |
 | Bukkit / Spigot / Paper / Purpur / Folia | `plugins/` | MC 1.17–1.21+ (Java 17+) | `plugins/WireGuardMinecraft/wireproxy.conf` |
+| Velocity | `plugins/` | Velocity 3.x+ (Java 17+) | `plugins/wireguard-minecraft/wireproxy.conf` |
 
 Platform descriptors coexisting in the universal JAR:
 - `fabric.mod.json` (`environment: "server"`, `fabricloader >= 0.14.0`, `java >= 17`)
 - `META-INF/mods.toml` (`loaderVersion = [1,)`, `displayTest = IGNORE_ALL_VERSION`)
 - `META-INF/neoforge.mods.toml` (`loaderVersion = [1,)`)
 - `plugin.yml` (`api-version: '1.17'`, `folia-supported: true`)
+- `velocity-plugin.json` (`id: "wireguard_minecraft"`)
 
 On Forge and NeoForge, physical-side detection fails closed: the mod stays disabled if `FMLEnvironment` does not explicitly confirm `DEDICATED_SERVER` or if lifecycle hooks cannot be registered.
 
@@ -91,7 +93,7 @@ Any of the following environment variables override the corresponding values in 
 
 ## Admin & Console Commands
 
-Available to **server console** and **OPs** (`wireguard.admin` on Bukkit/Spigot/Paper/Folia; OP level `>= 2` / MC 1.21.11+ `COMMANDS_GAMEMASTER` via reflective Brigadier on Fabric with Fabric API, Forge, and NeoForge). On Brigadier platforms, existing `/wireguard` or `/wg` commands owned by other mods/plugins (such as WorldGuard) are skipped rather than merged, and OP authorization is rechecked inside every execution callback.
+Available to **server console** and **OPs** (`wireguard.admin` on Bukkit/Spigot/Paper/Folia and Velocity; OP level `>= 2` / MC 1.21.11+ `COMMANDS_GAMEMASTER` via reflective Brigadier on Fabric with Fabric API, Forge, and NeoForge). On Brigadier platforms, existing `/wireguard` or `/wg` commands owned by other mods/plugins (such as WorldGuard) are skipped rather than merged, and OP authorization is rechecked inside every execution callback.
 
 - `/wireguard status` (alias `/wg status`) — live state (`RUNNING` explicitly indicates the `wireproxy` process is running, not a verified WireGuard handshake), PID, uptime, restart count, binary/config path, and last exit code/detail (never prints keys).
 - `/wireguard start` — start `wireproxy` if stopped/unconfigured (gracefully validates config).
@@ -107,7 +109,8 @@ wireguard-minecraft/
 ├── fabric/      # Fabric & Quilt DedicatedServerModInitializer adapter
 ├── forge/       # Forge @Mod reflection-safe adapter (MC 1.18.2–1.21+)
 ├── neoforge/    # NeoForge @Mod reflection-safe adapter (MC 1.20.2–1.21+)
-└── bukkit/      # Unified Bukkit/Spigot/Paper/Purpur/Folia JavaPlugin adapter
+├── bukkit/      # Unified Bukkit/Spigot/Paper/Purpur/Folia JavaPlugin adapter
+└── velocity/    # Velocity 3.x+ proxy adapter (velocity-plugin.json)
 ```
 
 ## Build & Release Packaging
