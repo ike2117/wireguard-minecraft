@@ -157,3 +157,5 @@ The wrapper trusts the OS user that runs the Minecraft server, and everything th
 ## License
 
 Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
+
+Licenses of the third-party components bundled in release JARs are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). Regenerate it when a bundled dependency or the Go toolchain changes.
