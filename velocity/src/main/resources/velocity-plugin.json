@@ -1,7 +1,7 @@
 {
   "id": "wireguard_minecraft",
   "name": "WireGuard Minecraft",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Cross-platform userspace WireGuard (wireproxy) wrapper for Velocity proxy servers.",
   "authors": ["ike2117"],
   "main": "com.github.ike2117.wireguard.velocity.VelocityWireGuardBootstrap"
