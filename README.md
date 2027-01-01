@@ -153,3 +153,7 @@ The wrapper trusts the OS user that runs the Minecraft server, and everything th
 - No-follow only covers the last path component. The config directory and its parents may be symbolic links, and must not be writable by untrusted users.
 - The snapshot and binary are verified right before each launch, but `wireproxy` is started by path. A process with the same user's privileges could still replace a file between verification and launch.
 - `WIREPROXY_BIN` is trusted as configured: it is **not** checksum-verified. The path itself must not be a symbolic link (set it to the output of `readlink -f`, e.g. for Homebrew or Nix installs); symbolic links in parent directories are followed.
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
