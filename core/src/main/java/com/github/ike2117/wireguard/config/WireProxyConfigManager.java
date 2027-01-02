@@ -24,13 +24,16 @@ import java.util.Set;
 
 /**
  * Manages {@code wireproxy.conf} generation, environment variable overrides (for Docker/Pterodactyl),
- * strict client-only / loopback-only validation, and private ({@code 0600}) runtime snapshot creation.
+ * strict validation, and private ({@code 0600}) runtime snapshot creation.
  *
- * <p>This wrapper operates strictly as an outbound WireGuard client:
+ * <p>This host is always the WireGuard peer that dials out, and nothing on it is reachable through the tunnel
+ * unless a server tunnel opts in:
  * <ul>
- *   <li>Only {@code [Interface]}, {@code [Peer]}, {@code [TCPClientTunnel]}, and {@code [UDPProxyTunnel]}
- *       sections are permitted. Inbound/proxy sections ({@code [TCPServerTunnel]}, {@code [UDPServerTunnel]},
- *       {@code [Socks5]}, {@code [http]}, {@code [SNI]}, or unknown sections) are rejected.</li>
+ *   <li>Only {@code [Interface]}, {@code [Peer]}, {@code [TCPClientTunnel]}, {@code [UDPProxyTunnel]},
+ *       {@code [TCPServerTunnel]}, and {@code [UDPServerTunnel]} sections are permitted. General proxy sections
+ *       ({@code [Socks5]}, {@code [http]}, {@code [SNI]}) and unknown sections are rejected.</li>
+ *   <li>Each {@code [TCPServerTunnel]} and {@code [UDPServerTunnel]} opens one port to the WireGuard side. It must
+ *       forward to numeric loopback, and every {@code [Peer]} then needs a narrow {@code AllowedIPs}.</li>
  *   <li>Fixed {@code [Interface] ListenPort} values are rejected so an ephemeral UDP port is always used.</li>
  *   <li>Every {@code [TCPClientTunnel]} and {@code [UDPProxyTunnel]} must bind to a numeric loopback address
  *       ({@code 127.0.0.0/8} or {@code [::1]}) and forward to a numeric {@code IP:port} target.</li>
@@ -82,7 +85,8 @@ public final class WireProxyConfigManager {
         boolean createdDefaultFile,
         String unconfiguredReason,
         List<String> warnings,
-        Set<String> redactSecrets
+        Set<String> redactSecrets,
+        boolean usesUdpServerTunnel
     ) {}
 
     private final Map<String, String> env;
@@ -96,8 +100,8 @@ public final class WireProxyConfigManager {
     }
 
     /**
-     * Generates a default client-only {@code wireproxy.conf} if missing, applies any {@code WG_*}
-     * environment overrides, enforces strict client-only / loopback-only validation, and writes a
+     * Generates a default outbound-only {@code wireproxy.conf} if missing, applies any {@code WG_*}
+     * environment overrides, enforces strict validation, and writes a
      * private ({@code 0600}) runtime configuration snapshot for {@code wireproxy}.
      */
     public ResolutionResult prepareConfig(Path configDir) throws IOException {
@@ -144,8 +148,9 @@ public final class WireProxyConfigManager {
             true,
             createdDefault,
             null,
-            List.of(),
-            config.secrets()
+            config.warnings(),
+            config.secrets(),
+            config.usesUdpServerTunnel()
         );
     }
 
@@ -227,7 +232,7 @@ public final class WireProxyConfigManager {
     }
 
     private static ResolutionResult unconfiguredResult(Path configFile, boolean createdDefault, String reason) {
-        return new ResolutionResult(false, configFile, null, false, createdDefault, reason, List.of(), Set.of());
+        return new ResolutionResult(false, configFile, null, false, createdDefault, reason, List.of(), Set.of(), false);
     }
 
     private static Path resolveConfinedWgConfig(Path configDir, String wgConfigValue)
@@ -321,9 +326,10 @@ public final class WireProxyConfigManager {
 
     public static String defaultTemplate() {
         return """
-            # WireGuard Minecraft (wireproxy) client-only configuration
-            # Allowed sections: [Interface], [Peer], [TCPClientTunnel], [UDPProxyTunnel].
-            # Inbound server/proxy sections and fixed [Interface] ListenPort values are rejected.
+            # WireGuard Minecraft (wireproxy) configuration
+            # This host dials out, and nothing on it is reachable through the tunnel by default.
+            # To open a local TCP or UDP port to a remote proxy such as mc-proxy, see "Inbound Ports" in the README.
+            # General proxy sections and fixed [Interface] ListenPort values are rejected.
             # Container/Pterodactyl deployments may override values via environment variables:
             #   WG_PRIVATE_KEY, WG_PEER_PUBLIC_KEY, WG_PRESHARED_KEY, WG_ENDPOINT,
             #   WG_ADDRESS, WG_MTU, WG_KEEPALIVE, WG_BIND_ADDRESS, WG_TARGET

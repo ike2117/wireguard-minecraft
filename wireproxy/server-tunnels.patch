@@ -1,0 +1,824 @@
+Server tunnels for wireproxy
+
+Applies to: https://github.com/windtf/wireproxy commit e00074911d2e8b23bac6b74703fa1a2b522cff2b
+Based on:   https://github.com/windtf/wireproxy/pull/227 by Brayden Habets,
+            commit 6c5fd3b6db58c11671384c0ac1d344ad8a6e3e25 (open and unreviewed when taken)
+License:    ISC, the same as wireproxy. See THIRD_PARTY_NOTICES.txt.
+
+See README.md in this directory for what differs from the pull request and how to update this file.
+
+diff --git a/config.go b/config.go
+index 9bf53ff45c153f6048124e280f6d7d721484e340..fe8b88894eece2f68fb3dfef6ded1981b88cdb1f 100644
+--- a/config.go
++++ b/config.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/base64"
+ 	"encoding/hex"
+ 	"errors"
++	"fmt"
+ 	"net"
+ 	"os"
+ 	"path/filepath"
+@@ -41,6 +42,14 @@ type UDPProxyTunnelConfig struct {
+ 	InactivityTimeout int
+ }
+ 
++// UDPServerTunnelConfig listens on the WireGuard side and forwards UDP
++// traffic to a target reachable from the local network.
++type UDPServerTunnelConfig struct {
++	ListenPort        int
++	Target            string
++	InactivityTimeout int
++}
++
+ type TCPClientTunnelConfig struct {
+ 	BindAddress *net.TCPAddr
+ 	Target      string
+@@ -596,6 +605,41 @@ func parseUDPProxyTunnelConfig(section *ini.Section) (RoutineSpawner, error) {
+ 	return config, nil
+ }
+ 
++func parseUDPServerTunnelConfig(section *ini.Section) (RoutineSpawner, error) {
++	config := &UDPServerTunnelConfig{InactivityTimeout: udpServerDefaultTimeout}
++
++	listenPort, err := parsePort(section, "ListenPort")
++	if err != nil {
++		return nil, err
++	}
++	if listenPort == 0 {
++		return nil, errors.New("ListenPort should not be 0")
++	}
++	config.ListenPort = listenPort
++
++	target, err := parseString(section, "Target")
++	if err != nil {
++		return nil, err
++	}
++	if target == "" {
++		return nil, errors.New("Target should not be empty")
++	}
++	config.Target = target
++
++	if sectionKey, err := section.GetKey("InactivityTimeout"); err == nil {
++		timeout, err := sectionKey.Int()
++		if err != nil {
++			return nil, err
++		}
++		if timeout < 1 || timeout > udpServerMaxTimeout {
++			return nil, fmt.Errorf("InactivityTimeout of UDPServerTunnel should be between 1 and %d", udpServerMaxTimeout)
++		}
++		config.InactivityTimeout = timeout
++	}
++
++	return config, nil
++}
++
+ // Takes a function that parses an individual section into a config, and apply it on all
+ // specified sections
+ func parseRoutinesConfig(routines *[]RoutineSpawner, cfg *ini.File, sectionName string, f func(*ini.Section) (RoutineSpawner, error)) error {
+@@ -708,6 +752,11 @@ func ParseConfig(path string) (*Configuration, error) {
+ 		return nil, err
+ 	}
+ 
++	err = parseRoutinesConfig(&routinesSpawners, cfg, "UDPServerTunnel", parseUDPServerTunnelConfig)
++	if err != nil {
++		return nil, err
++	}
++
+ 	return &Configuration{
+ 		Device:   device,
+ 		Routines: routinesSpawners,
+diff --git a/routine.go b/routine.go
+index 731d01751e987551bfbdc8ed0ece5fc2dd03002e..352f17e0b3aa6a24c09051a7c97dab1cc9fa1351 100644
+--- a/routine.go
++++ b/routine.go
+@@ -345,29 +345,6 @@ func (conf *STDIOTunnelConfig) SpawnRoutine(vt *VirtualTun) {
+ 	go STDIOTcpForward(vt, raddr, conf.Input, conf.Output)
+ }
+ 
+-// tcpServerForward starts a new connection locally and forward traffic from `conn`
+-func tcpServerForward(vt *VirtualTun, raddr *addressPort, conn net.Conn) {
+-	target, err := vt.resolveToAddrPort(raddr)
+-	if err != nil {
+-		_ = conn.Close()
+-		errorLogger.Printf("TCP Server Tunnel to %s: %s\n", target, err.Error())
+-		return
+-	}
+-
+-	tcpAddr := net.TCPAddrFromAddrPort(*target)
+-
+-	sconn, err := net.DialTCP("tcp", nil, tcpAddr)
+-	if err != nil {
+-		_ = conn.Close()
+-		errorLogger.Printf("TCP Server Tunnel to %s: %s\n", target, err.Error())
+-		return
+-	}
+-
+-	go connForward(sconn, conn)
+-	go connForward(conn, sconn)
+-
+-}
+-
+ // SpawnRoutine spawns a TCP server on wireguard which acts as a proxy to the specified target
+ func (conf *TCPServerTunnelConfig) SpawnRoutine(vt *VirtualTun) {
+ 	raddr, err := parseAddressPort(conf.Target)
+@@ -381,12 +358,15 @@ func (conf *TCPServerTunnelConfig) SpawnRoutine(vt *VirtualTun) {
+ 		log.Fatal(err)
+ 	}
+ 
++	relay := newTCPServerRelay(conf.Target, func() (*netip.AddrPort, error) {
++		return vt.resolveToAddrPort(raddr)
++	}, tcpServerMaxConns)
+ 	for {
+ 		conn, err := server.Accept()
+ 		if err != nil {
+ 			log.Fatal(err)
+ 		}
+-		go tcpServerForward(vt, raddr, conn)
++		relay.accept(conn)
+ 	}
+ }
+ 
+diff --git a/tcp_server_tunnel.go b/tcp_server_tunnel.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6840d9a1f49f9e51192bf2ffdc87db4d9ea96eca
+--- /dev/null
++++ b/tcp_server_tunnel.go
+@@ -0,0 +1,107 @@
++package wireproxy
++
++import (
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"sync"
++	"time"
++)
++
++const (
++	// The limit is per tunnel, so tunnels cannot use up each other's connections.
++	tcpServerMaxConns    = 1024
++	tcpServerDialTimeout = 5 * time.Second
++	throttledLogInterval = 10 * time.Second
++)
++
++// tcpServerRelay connects accepted WireGuard connections to a local target.
++type tcpServerRelay struct {
++	resolve func() (*netip.AddrPort, error)
++	slots   chan struct{}
++	log     *throttledLog
++}
++
++func newTCPServerRelay(target string, resolve func() (*netip.AddrPort, error), maxConns int) *tcpServerRelay {
++	return &tcpServerRelay{
++		resolve: resolve,
++		slots:   make(chan struct{}, maxConns),
++		log:     newThrottledLog("TCPServerTunnel to " + target),
++	}
++}
++
++// accept relays conn in the background, or closes it if the connection limit is reached.
++func (r *tcpServerRelay) accept(conn net.Conn) {
++	select {
++	case r.slots <- struct{}{}:
++	default:
++		_ = conn.Close()
++		r.log.error("rejecting new connections", errors.New("connection limit reached"))
++		return
++	}
++	go func() {
++		defer func() { <-r.slots }()
++		if err := r.relay(conn); err != nil {
++			r.log.error("could not connect", err)
++		}
++	}()
++}
++
++// relay blocks until both directions have ended. It returns an error only if the target was not reached.
++func (r *tcpServerRelay) relay(conn net.Conn) error {
++	defer func() { _ = conn.Close() }()
++	target, err := r.resolve()
++	if err != nil {
++		return err
++	}
++	local, err := net.DialTimeout("tcp", target.String(), tcpServerDialTimeout)
++	if err != nil {
++		return err
++	}
++	defer func() { _ = local.Close() }()
++
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		pump(local, conn)
++	}()
++	pump(conn, local)
++	<-done
++	return nil
++}
++
++// pump copies from src to dst. A clean end is passed on as a half-close, so that the other direction can
++// finish. Otherwise both sides are closed, so that the other direction cannot block forever.
++func pump(dst, src net.Conn) {
++	if _, err := io.Copy(dst, src); err == nil {
++		if half, ok := dst.(interface{ CloseWrite() error }); ok && half.CloseWrite() == nil {
++			return
++		}
++	}
++	_ = dst.Close()
++	_ = src.Close()
++}
++
++// throttledLog logs each kind of message at most once per throttledLogInterval, since remote traffic can
++// trigger them at will.
++type throttledLog struct {
++	prefix string
++	mu     sync.Mutex
++	last   map[string]time.Time
++}
++
++func newThrottledLog(prefix string) *throttledLog {
++	return &throttledLog{prefix: prefix, last: make(map[string]time.Time)}
++}
++
++func (l *throttledLog) error(what string, err error) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	now := time.Now()
++	if last, ok := l.last[what]; ok && now.Sub(last) < throttledLogInterval {
++		return
++	}
++	l.last[what] = now
++	errorLogger.Printf("%s: %s: %v", l.prefix, what, err)
++}
+diff --git a/tcp_server_tunnel_test.go b/tcp_server_tunnel_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5303dd6d761b9e16fa5e7c1a26452761ea844751
+--- /dev/null
++++ b/tcp_server_tunnel_test.go
+@@ -0,0 +1,96 @@
++package wireproxy
++
++import (
++	"io"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++)
++
++func listenLoopbackTCP(t *testing.T) *net.TCPListener {
++	t.Helper()
++	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++	return ln
++}
++
++// startTCPRelay returns a function that opens a connection through a relay to target.
++func startTCPRelay(t *testing.T, target *net.TCPAddr, maxConns int) func() *net.TCPConn {
++	t.Helper()
++	ln := listenLoopbackTCP(t)
++	relay := newTCPServerRelay(target.String(), func() (*netip.AddrPort, error) {
++		addr := target.AddrPort()
++		return &addr, nil
++	}, maxConns)
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			relay.accept(conn)
++		}
++	}()
++	return func() *net.TCPConn {
++		conn, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = conn.Close() })
++		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++		return conn
++	}
++}
++
++func TestTCPServerTunnelPassesOnHalfClose(t *testing.T) {
++	target := listenLoopbackTCP(t)
++	go func() {
++		conn, err := target.Accept()
++		if err != nil {
++			return
++		}
++		defer func() { _ = conn.Close() }()
++		request, _ := io.ReadAll(conn) // Needs the client's half-close.
++		_, _ = conn.Write(append([]byte("re: "), request...))
++	}()
++
++	conn := startTCPRelay(t, target.Addr().(*net.TCPAddr), 1)()
++	_, _ = conn.Write([]byte("hello"))
++	_ = conn.CloseWrite()
++	reply, err := io.ReadAll(conn)
++	if err != nil || string(reply) != "re: hello" {
++		t.Fatalf("got %q, %v", reply, err)
++	}
++}
++
++func TestTCPServerTunnelClosesConnectionsItCannotRelay(t *testing.T) {
++	target := listenLoopbackTCP(t)
++	connect := startTCPRelay(t, target.Addr().(*net.TCPAddr), 1)
++	closed := func(conn *net.TCPConn) bool {
++		_, err := conn.Read(make([]byte, 1))
++		netErr, ok := err.(net.Error)
++		return err != nil && (!ok || !netErr.Timeout())
++	}
++
++	first := connect()
++	local, err := target.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !closed(connect()) {
++		t.Fatal("connection above the limit stayed open")
++	}
++
++	// A finished connection frees its slot, and a missing target closes the connection.
++	_ = target.Close()
++	_ = first.Close()
++	_ = local.Close()
++	time.Sleep(200 * time.Millisecond)
++	if !closed(connect()) {
++		t.Fatal("connection without a target stayed open")
++	}
++}
+diff --git a/udp_server_tunnel.go b/udp_server_tunnel.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af232df4b9
+--- /dev/null
++++ b/udp_server_tunnel.go
+@@ -0,0 +1,202 @@
++package wireproxy
++
++import (
++	"errors"
++	"io"
++	"log"
++	"net"
++	"os"
++	"sync"
++	"time"
++)
++
++const (
++	udpServerDefaultTimeout = 60    // seconds
++	udpServerMaxTimeout     = 86400 // seconds
++	// Each session holds a socket, a goroutine and a 64 KiB buffer.
++	// The limit is per listener, so tunnels cannot use up each other's sessions.
++	udpServerMaxSessions  = 1024
++	udpServerErrorPause   = 50 * time.Millisecond
++	udpServerWriteTimeout = 500 * time.Millisecond
++)
++
++// SpawnRoutine listens for UDP on the WireGuard side and forwards each remote
++// peer to the configured local target.
++// Flow: <WireGuard peer> --(wireguard)--> ListenPort --> Target (local network)
++func (conf *UDPServerTunnelConfig) SpawnRoutine(vt *VirtualTun) {
++	target, err := net.ResolveUDPAddr("udp", conf.Target)
++	if err != nil {
++		log.Fatalf("UDPServerTunnel: could not resolve target %s: %v", conf.Target, err)
++	}
++
++	started := 0
++	for _, addr := range vt.Conf.Endpoint {
++		listener, err := vt.Tnet.ListenUDP(&net.UDPAddr{IP: addr.AsSlice(), Port: conf.ListenPort})
++		if err != nil {
++			errorLogger.Printf("UDPServerTunnel: could not listen on WireGuard address %s port %d: %v", addr, conf.ListenPort, err)
++			continue
++		}
++
++		started++
++		log.Printf("UDPServerTunnel listening on %s, forwarding to %s", listener.LocalAddr(), conf.Target)
++		timeout := time.Duration(conf.InactivityTimeout) * time.Second
++		go newUDPServerRelay(listener, target, timeout, udpServerMaxSessions).serve()
++	}
++
++	if started == 0 {
++		log.Fatal("UDPServerTunnel: could not listen on any WireGuard interface address")
++	}
++}
++
++// udpServerRelay relays datagrams between WireGuard peers and a local target.
++// Each remote ip:port owns one connected local socket, so that replies can be
++// matched back to it. Sessions end once the remote side has been silent for
++// timeout; replies from the target alone do not keep them open.
++type udpServerRelay struct {
++	listener    net.PacketConn
++	target      *net.UDPAddr
++	timeout     time.Duration
++	maxSessions int
++	log         *throttledLog
++
++	writeMu  sync.Mutex // held while replying, since the write deadline belongs to the whole listener
++	mu       sync.Mutex // guards sessions
++	sessions map[string]*udpSession
++}
++
++func newUDPServerRelay(listener net.PacketConn, target *net.UDPAddr, timeout time.Duration, maxSessions int) *udpServerRelay {
++	return &udpServerRelay{
++		listener:    listener,
++		target:      target,
++		timeout:     timeout,
++		maxSessions: maxSessions,
++		log:         newThrottledLog("UDPServerTunnel to " + target.String()),
++		sessions:    make(map[string]*udpSession),
++	}
++}
++
++// serve forwards datagrams to the target until the listener is closed.
++func (r *udpServerRelay) serve() {
++	defer r.closeAll()
++
++	buf := make([]byte, 64*1024)
++	for {
++		n, src, err := r.listener.ReadFrom(buf)
++		if err != nil {
++			// netstack reports a closed endpoint as io.EOF.
++			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
++				return
++			}
++			r.log.error("could not read from WireGuard", err)
++			time.Sleep(udpServerErrorPause)
++			continue
++		}
++
++		sess := r.session(src)
++		if sess == nil {
++			continue
++		}
++		if _, err := sess.remoteConn.Write(buf[:n]); err != nil {
++			// An earlier datagram that the target refused is reported here, before this one is sent.
++			if _, err := sess.remoteConn.Write(buf[:n]); err != nil {
++				r.log.error("could not write to target", err)
++			}
++		}
++	}
++}
++
++// session returns the session of src and marks it as active, or nil if none can be opened.
++func (r *udpServerRelay) session(src net.Addr) *udpSession {
++	key := src.String()
++
++	// Held throughout, so that a session cannot expire between being found and being marked.
++	r.mu.Lock()
++	defer r.mu.Unlock()
++
++	if sess, ok := r.sessions[key]; ok {
++		sess.touch()
++		return sess
++	}
++	if len(r.sessions) >= r.maxSessions {
++		// Existing sessions win, so a flood of new sources cannot disconnect anyone.
++		r.log.error("dropping new sources", errors.New("session limit reached"))
++		return nil
++	}
++
++	conn, err := net.DialUDP("udp", nil, r.target)
++	if err != nil {
++		r.log.error("could not dial target", err)
++		return nil
++	}
++	sess := &udpSession{
++		remoteConn:    conn,
++		lastActive:    time.Now(),
++		closeChan:     make(chan struct{}),
++		inactivityDur: r.timeout,
++	}
++	_ = conn.SetReadDeadline(sess.lastActive.Add(r.timeout))
++	r.sessions[key] = sess
++	go r.relayReplies(key, src, sess)
++	return sess
++}
++
++// relayReplies copies datagrams from the target back to peer until the session expires.
++func (r *udpServerRelay) relayReplies(key string, peer net.Addr, sess *udpSession) {
++	buf := make([]byte, 64*1024)
++	for {
++		n, err := sess.remoteConn.Read(buf)
++		switch {
++		case err == nil:
++			if err := r.reply(buf[:n], peer); err != nil {
++				r.log.error("could not write to WireGuard", err)
++			}
++		case errors.Is(err, net.ErrClosed):
++			return
++		case errors.Is(err, os.ErrDeadlineExceeded):
++			if r.expire(key, sess) {
++				return
++			}
++		default:
++			// Usually the target is not running (yet). The session and its local port stay valid.
++			r.log.error("could not read from target", err)
++			time.Sleep(udpServerErrorPause)
++		}
++	}
++}
++
++// reply sends one datagram to peer. Without a deadline netstack could block forever, and the session
++// would never notice that it has expired.
++func (r *udpServerRelay) reply(datagram []byte, peer net.Addr) error {
++	r.writeMu.Lock()
++	defer r.writeMu.Unlock()
++	if err := r.listener.SetWriteDeadline(time.Now().Add(udpServerWriteTimeout)); err != nil {
++		return err
++	}
++	_, err := r.listener.WriteTo(datagram, peer)
++	return err
++}
++
++// expire removes sess if its peer has been silent for the whole timeout. Otherwise it moves the deadline.
++func (r *udpServerRelay) expire(key string, sess *udpSession) bool {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++
++	if sess.inactive(time.Now()) {
++		sess.close()
++		delete(r.sessions, key)
++		return true
++	}
++	sess.activityMu.Lock()
++	deadline := sess.lastActive.Add(r.timeout)
++	sess.activityMu.Unlock()
++	return sess.remoteConn.SetReadDeadline(deadline) != nil
++}
++
++func (r *udpServerRelay) closeAll() {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	for key, sess := range r.sessions {
++		sess.close()
++		delete(r.sessions, key)
++	}
++}
+diff --git a/udp_server_tunnel_test.go b/udp_server_tunnel_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..41d0c1b474a93f05d0cec3cc957e1356fa004d8d
+--- /dev/null
++++ b/udp_server_tunnel_test.go
+@@ -0,0 +1,254 @@
++package wireproxy
++
++import (
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"golang.zx2c4.com/wireguard/tun/netstack"
++)
++
++func listenLoopbackUDP(t *testing.T, port int) *net.UDPConn {
++	t.Helper()
++	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	return conn
++}
++
++// startEcho prefixes each reply with the port that the target saw.
++func startEcho(conn *net.UDPConn) {
++	go func() {
++		buf := make([]byte, 64*1024)
++		for {
++			n, addr, err := conn.ReadFromUDP(buf)
++			if err != nil {
++				return
++			}
++			_, _ = conn.WriteToUDP([]byte(addr.String()+" "+string(buf[:n])), addr)
++		}
++	}()
++}
++
++func startRelay(t *testing.T, target net.Addr, timeout time.Duration, maxSessions int) (*udpServerRelay, *net.UDPAddr) {
++	t.Helper()
++	listener := listenLoopbackUDP(t, 0)
++	relay := newUDPServerRelay(listener, target.(*net.UDPAddr), timeout, maxSessions)
++	go relay.serve()
++	return relay, listener.LocalAddr().(*net.UDPAddr)
++}
++
++func dialRelay(t *testing.T, addr *net.UDPAddr) net.Conn {
++	t.Helper()
++	conn, err := net.DialUDP("udp", nil, addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	return conn
++}
++
++// ask sends one datagram and returns the reply, or "" if there is none within wait.
++func ask(t *testing.T, conn net.Conn, payload string, wait time.Duration) string {
++	t.Helper()
++	if _, err := conn.Write([]byte(payload)); err != nil {
++		t.Fatal(err)
++	}
++	_ = conn.SetReadDeadline(time.Now().Add(wait))
++	buf := make([]byte, 64*1024)
++	n, err := conn.Read(buf)
++	if err != nil {
++		return ""
++	}
++	return string(buf[:n])
++}
++
++func (r *udpServerRelay) count() int {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return len(r.sessions)
++}
++
++func waitForSessions(t *testing.T, relay *udpServerRelay, want int, wait time.Duration) {
++	t.Helper()
++	for end := time.Now().Add(wait); relay.count() != want; time.Sleep(5 * time.Millisecond) {
++		if time.Now().After(end) {
++			t.Fatalf("%d sessions, want %d", relay.count(), want)
++		}
++	}
++}
++
++func TestUDPServerTunnelKeepsOneLocalSocketPerSource(t *testing.T) {
++	target := listenLoopbackUDP(t, 0)
++	startEcho(target)
++	_, addr := startRelay(t, target.LocalAddr(), time.Minute, 10)
++
++	a, b := dialRelay(t, addr), dialRelay(t, addr)
++	a1, b1 := ask(t, a, "x", 2*time.Second), ask(t, b, "x", 2*time.Second)
++	if a1 == "" || b1 == "" || a1 == b1 {
++		t.Fatalf("replies %q and %q, want two different local sockets", a1, b1)
++	}
++	if a2 := ask(t, a, "x", 2*time.Second); a2 != a1 {
++		t.Fatalf("local socket changed: %q, then %q", a1, a2)
++	}
++}
++
++func TestUDPServerTunnelDropsNewSourcesAtTheLimit(t *testing.T) {
++	target := listenLoopbackUDP(t, 0)
++	startEcho(target)
++	relay, addr := startRelay(t, target.LocalAddr(), 300*time.Millisecond, 2)
++
++	a, b, c := dialRelay(t, addr), dialRelay(t, addr), dialRelay(t, addr)
++	if ask(t, a, "a", 2*time.Second) == "" || ask(t, b, "b", 2*time.Second) == "" {
++		t.Fatal("no reply below the limit")
++	}
++	if reply := ask(t, c, "c", 100*time.Millisecond); reply != "" {
++		t.Fatalf("reply above the limit: %q", reply)
++	}
++	if ask(t, a, "a", 2*time.Second) == "" {
++		t.Fatal("existing session was dropped")
++	}
++
++	waitForSessions(t, relay, 0, 3*time.Second)
++	if ask(t, c, "c", 2*time.Second) == "" {
++		t.Fatal("no reply after a slot became free")
++	}
++}
++
++func TestUDPServerTunnelExpiresAlthoughTargetKeepsSending(t *testing.T) {
++	target := listenLoopbackUDP(t, 0)
++	relay, addr := startRelay(t, target.LocalAddr(), 300*time.Millisecond, 10)
++
++	if _, err := dialRelay(t, addr).Write([]byte("subscribe")); err != nil {
++		t.Fatal(err)
++	}
++	_, local, err := target.ReadFromUDP(make([]byte, 100))
++	if err != nil {
++		t.Fatal(err)
++	}
++	stop := make(chan struct{})
++	defer close(stop)
++	go func() {
++		for {
++			select {
++			case <-stop:
++				return
++			case <-time.After(time.Millisecond):
++				_, _ = target.WriteToUDP([]byte("spam"), local)
++			}
++		}
++	}()
++	waitForSessions(t, relay, 0, 3*time.Second)
++}
++
++func TestUDPServerTunnelStaysOpenWhileSourceIsActive(t *testing.T) {
++	target := listenLoopbackUDP(t, 0)
++	startEcho(target)
++	_, addr := startRelay(t, target.LocalAddr(), 300*time.Millisecond, 10)
++
++	conn := dialRelay(t, addr)
++	first := ask(t, conn, "x", 2*time.Second)
++	for range 10 {
++		time.Sleep(100 * time.Millisecond)
++		if got := ask(t, conn, "x", 2*time.Second); got != first {
++			t.Fatalf("local socket changed: %q, then %q", first, got)
++		}
++	}
++}
++
++func TestUDPServerTunnelSurvivesTargetRestart(t *testing.T) {
++	target := listenLoopbackUDP(t, 0)
++	port := target.LocalAddr().(*net.UDPAddr).Port
++	relay, addr := startRelay(t, target.LocalAddr(), time.Minute, 10)
++	_ = target.Close()
++
++	conn := dialRelay(t, addr)
++	for range 20 {
++		if reply := ask(t, conn, "x", 10*time.Millisecond); reply != "" {
++			t.Fatalf("reply without a target: %q", reply)
++		}
++	}
++	if got := relay.count(); got != 1 {
++		t.Fatalf("%d sessions, want 1", got)
++	}
++
++	startEcho(listenLoopbackUDP(t, port))
++	if ask(t, conn, "x", 2*time.Second) == "" {
++		t.Fatal("first datagram after the restart was lost")
++	}
++}
++
++func TestUDPServerTunnelOverNetstack(t *testing.T) {
++	target := listenLoopbackUDP(t, 0)
++	startEcho(target)
++
++	deviceAddr := netip.MustParseAddr("10.99.0.2")
++	_, tnet, err := netstack.CreateNetTUN([]netip.Addr{deviceAddr}, nil, 1420)
++	if err != nil {
++		t.Fatal(err)
++	}
++	listener, err := tnet.ListenUDP(&net.UDPAddr{IP: deviceAddr.AsSlice()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan struct{})
++	go func() {
++		newUDPServerRelay(listener, target.LocalAddr().(*net.UDPAddr), time.Minute, 10).serve()
++		close(done)
++	}()
++
++	client, err := tnet.DialUDP(nil, listener.LocalAddr().(*net.UDPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = client.Close() }()
++	if ask(t, client, "netstack", 2*time.Second) == "" {
++		t.Fatal("no reply over netstack")
++	}
++
++	_ = listener.Close()
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("serve did not return after the listener was closed")
++	}
++}
++
++func TestParseUDPServerTunnelConfig(t *testing.T) {
++	parse := func(body string) (*UDPServerTunnelConfig, error) {
++		iniData, err := loadIniConfig("[UDPServerTunnel]\n" + body)
++		if err != nil {
++			t.Fatal(err)
++		}
++		spawner, err := parseUDPServerTunnelConfig(iniData.Section("UDPServerTunnel"))
++		if err != nil {
++			return nil, err
++		}
++		return spawner.(*UDPServerTunnelConfig), nil
++	}
++
++	got, err := parse("ListenPort = 19132\nTarget = 127.0.0.1:19133\nInactivityTimeout = 30")
++	if err != nil || *got != (UDPServerTunnelConfig{19132, "127.0.0.1:19133", 30}) {
++		t.Fatalf("got %+v, %v", got, err)
++	}
++	got, err = parse("ListenPort = 19132\nTarget = 127.0.0.1:19133")
++	if err != nil || got.InactivityTimeout != udpServerDefaultTimeout {
++		t.Fatalf("got %+v, %v", got, err)
++	}
++
++	for _, body := range []string{
++		"Target = 127.0.0.1:19132",
++		"ListenPort = 0\nTarget = 127.0.0.1:19132",
++		"ListenPort = 19132",
++		"ListenPort = 19132\nTarget = 127.0.0.1:19132\nInactivityTimeout = 0",
++		"ListenPort = 19132\nTarget = 127.0.0.1:19132\nInactivityTimeout = -1",
++		"ListenPort = 19132\nTarget = 127.0.0.1:19132\nInactivityTimeout = 86401",
++	} {
++		if _, err := parse(body); err == nil {
++			t.Errorf("accepted %q", body)
++		}
++	}
++}

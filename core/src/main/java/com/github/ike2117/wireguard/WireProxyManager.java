@@ -2,6 +2,7 @@ package com.github.ike2117.wireguard;
 
 import com.github.ike2117.wireguard.binary.BinaryExtractor;
 import com.github.ike2117.wireguard.binary.HostPlatform;
+import com.github.ike2117.wireguard.binary.UdpServerTunnelProbe;
 import com.github.ike2117.wireguard.config.WireProxyConfigManager;
 import com.github.ike2117.wireguard.platform.WireGuardPlatform;
 import java.io.BufferedReader;
@@ -25,7 +26,7 @@ import java.util.regex.Pattern;
 
 /**
  * Manages the full lifecycle of the userspace {@code wireproxy} subprocess:
- * binary extraction &amp; SHA-256 verification, client-only config &amp; env var resolution into a
+ * binary extraction &amp; SHA-256 verification, config &amp; env var resolution into a
  * private {@code 0600} snapshot, asynchronous daemon stdout/stderr log forwarding with secret redaction,
  * exponential-backoff watchdog restarts (with binary and snapshot re-verification before every launch),
  * and confirmed graceful-to-forced teardown.
@@ -97,6 +98,7 @@ public final class WireProxyManager implements AutoCloseable {
         boolean temporaryConfig;
         Path snapshotPath;
         String snapshotSha256;
+        boolean usesUdpServerTunnel;
         Set<String> redactSecrets = Set.of();
     }
 
@@ -276,6 +278,7 @@ public final class WireProxyManager implements AutoCloseable {
         run.snapshotPath = config.effectiveConfigPath();
         run.snapshotSha256 = config.snapshotSha256();
         run.redactSecrets = config.redactSecrets();
+        run.usesUdpServerTunnel = config.usesUdpServerTunnel();
         run.watchdog = new Thread(
             () -> supervise(run, configDir),
             "wireguard-watchdog-" + platform.platformName()
@@ -466,8 +469,17 @@ public final class WireProxyManager implements AutoCloseable {
                 verifySnapshotIntegrity(run);
                 verifiedBinary = resolveAndVerifyBinary(configDir, false);
                 activeBinaryPath = verifiedBinary;
+                if (run.usesUdpServerTunnel && !UdpServerTunnelProbe.isSupported(verifiedBinary, configDir)) {
+                    throw new IOException(
+                        "this wireproxy does not support [UDPServerTunnel] and would silently ignore it: " + verifiedBinary
+                            + ". Use the binary bundled in release JARs (unset " + ENV_WIREPROXY_BIN
+                            + "), or remove the [UDPServerTunnel] sections"
+                    );
+                }
+            } catch (InterruptedException e) {
+                return; // stop() was called while the binary was checked.
             } catch (IOException | RuntimeException e) {
-                String msg = "Pre-launch integrity check failed: " + e.getMessage();
+                String msg = "Pre-launch check failed: " + e.getMessage();
                 platform.logger().error(msg, e);
                 synchronized (stateLock) {
                     if (session == run && !run.stopRequested) {

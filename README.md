@@ -1,8 +1,8 @@
 # WireGuard Minecraft
 
-A cross-platform **client-only userspace WireGuard (`wireproxy`) wrapper** for Minecraft servers, designed for **outbound connections to a WireGuard mesh or remote proxy** without requiring root privileges, kernel modules, or OS-level TUN interfaces.
+A cross-platform **userspace WireGuard (`wireproxy`) wrapper** for Minecraft servers. It connects a server to a WireGuard mesh or remote proxy without requiring root privileges, kernel modules, or OS-level TUN interfaces, for example on Pterodactyl.
 
-> **Strict Client-Only Policy:** This plugin/mod does **not** accept inbound external TCP/UDP tunnel connections. All inbound/server/proxy sections (`[TCPServerTunnel]`, `[UDPServerTunnel]`, `[Socks5]`, `[http]`, `[SNI]`), unknown sections, fixed `[Interface] ListenPort` values, and non-loopback `BindAddress` values are rejected.
+> **Dial-Out Peer, Nothing Exposed by Default:** The server is always the WireGuard peer that dials out. Out of the box, only outbound tunnels are possible, and they listen on loopback only. Remote peers can reach a local port only if you add a `[TCPServerTunnel]` or `[UDPServerTunnel]` section for it, see [Inbound Ports](#inbound-ports). Such a tunnel leads to one numeric loopback address and port, never into your LAN, and requires a narrow `AllowedIPs`. General proxy sections (`[Socks5]`, `[http]`, `[SNI]`), unknown sections, and fixed `[Interface] ListenPort` values are rejected.
 >
 > **Network-layer note:** WireGuard itself uses an ephemeral local UDP socket to communicate with the configured `[Peer] Endpoint`. If your deployment requires blocking unsolicited inbound UDP packets at the network layer, enforce that via your host or container firewall.
 
@@ -13,16 +13,17 @@ Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireG
 - **Zero privileged operations:** Never invokes `wg-quick`, `ip`, `iptables`, or `/dev/net/tun`. Works inside Pterodactyl, Docker, Kubernetes, and shared Minecraft hosts.
 - **Single universal polyglot JAR:** `build/libs/wireguard-minecraft-0.2.3-universal.jar` targets **Java 17 bytecode** (`options.release = 17`, compatible with Java 17/21/25 and MC **1.17–1.21+**) with zero NMS and zero runtime library dependencies.
 - **SHA-256 binary extraction & symlink hygiene:** Detects `linux-amd64`, `linux-arm64`, and `windows-amd64`, rejects symbolic links for `<configDir>/bin`, the extracted binary, and the `.sha256` sidecar, verifies SHA-256 against the embedded checksum before extraction and before every watchdog restart, and applies POSIX executable permissions.
-- **Immutable `0600` runtime config snapshot:** Every validated session generates a private (`0600` POSIX) `.wireproxy-runtime.conf` snapshot canonically from the validated fields (with any in-directory `WGConfig` inlined; source text is never copied) and re-verifies its SHA-256 before every watchdog launch, so runtime edits to `wireproxy.conf` cannot bypass client-only validation.
+- **Immutable `0600` runtime config snapshot:** Every validated session generates a private (`0600` POSIX) `.wireproxy-runtime.conf` snapshot canonically from the validated fields (with any in-directory `WGConfig` inlined; source text is never copied) and re-verifies its SHA-256 before every watchdog launch, so runtime edits to `wireproxy.conf` cannot bypass validation.
 - **Daemon watchdog, hardened log redaction & confirmed teardown:** Pipes stdout and stderr asynchronously on daemon threads prefixed with `[WireProxy]`, redacts known configured keys, sensitive key assignments, and `go-ini`/`wireproxy` parse errors that echo config text on a best-effort basis, restarts unexpected exits with exponential backoff (`3s`, `6s`, `15s`, resetting after 60s of stable uptime), and confirms child exit after `destroy()` → 3s grace → `destroyForcibly()` (refusing to report `STOPPED` or spawn overlapping children if termination fails).
 - **Threading & Folia compatibility:** Subprocess I/O, binary extraction, watchdog restarts, and lifecycle commands execute off Minecraft's main/region threads. On Paper/Folia, player command replies are dispatched back onto Folia's entity scheduler (or Bukkit's main scheduler on classic Bukkit/Spigot); on Fabric/Forge/NeoForge, Brigadier replies dispatch back to the server executor when resolvable, and otherwise go to the server log only; on Velocity, Adventure `Component` replies are delivered safely via `CommandSource#sendMessage`.
-- **Linux Landlock smoke test (`wireproxy v1.1.3`):** Verified on Linux kernel `6.12.122+deb13-amd64` with the `landlock` LSM active — both credentials-only configs and loopback `[TCPClientTunnel]` (`127.0.0.1`) / `[UDPProxyTunnel]` (`127.0.0.1`) bound and listened cleanly with zero Landlock errors. Note that `wireproxy` applies Linux Landlock sandboxing when supported; if a stricter container seccomp/Landlock policy blocks `ListenTCP` on another host, check `[WireProxy]` logs.
+- **Linux Landlock:** `wireproxy` sandboxes itself with Landlock where the kernel supports it. Outbound and inbound tunnels were tested with it on Debian 13 (kernel `6.12`). If a stricter container policy blocks a tunnel on another host, check the `[WireProxy]` logs.
 
 ## Use Cases
 
 - **Join a hosted server or Velocity proxy to a private backend mesh.** On Pterodactyl, Docker, Kubernetes, or shared hosts without root or TUN access, give each backend its own `[TCPClientTunnel]` and point the proxy at the loopback address (e.g. `127.0.0.1:25566` in `velocity.toml`).
 - **Reach private services without exposing backend IPs.** Connect to a remote database or internal proxy through `[TCPClientTunnel]`, or a UDP service such as a voice chat server through `[UDPProxyTunnel]`.
-- **Keep tunnels strictly outbound.** Local software connects to a loopback `[TCPClientTunnel]` / `[UDPProxyTunnel]` listener, which forwards to one fixed target on the remote peer's side. Nothing is exposed to the mesh, and the host gets no general network route into it.
+- **Run the backend of [mc-proxy](https://github.com/ike2117/mc-proxy) without root.** The proxy on a VPS reaches Java, Bedrock (Geyser), voice chat and other mods through [inbound ports](#inbound-ports).
+- **Keep tunnels strictly outbound.** Unless you add inbound ports, local software connects to a loopback `[TCPClientTunnel]` / `[UDPProxyTunnel]` listener, which forwards to one fixed target on the remote peer's side. Nothing is exposed to the mesh, and the host gets no general network route into it.
 
 ## Supported Platforms & Versions
 
@@ -45,12 +46,13 @@ On Forge and NeoForge, physical-side detection fails closed: the mod stays disab
 
 ## Configuration (`wireproxy.conf`)
 
-On first boot, a client-only default `wireproxy.conf` is generated in the platform config directory. If placeholder keys, missing/example endpoints, disallowed sections, or non-loopback binds are detected, the wrapper logs a clear warning and **halts tunnel startup gracefully without crashing the server**.
+On first boot, an outbound-only default `wireproxy.conf` is generated in the platform config directory. If placeholder keys, missing/example endpoints, disallowed sections, or non-loopback binds are detected, the wrapper logs a clear warning and **halts tunnel startup gracefully without crashing the server**.
 
-Allowed sections: `[Interface]`, `[Peer]`, `[TCPClientTunnel]`, and `[UDPProxyTunnel]`.
-- `[Interface]` accepts `PrivateKey`, `Address`, `DNS`, and `MTU` (`576–65535`). `ListenPort` (client-only uses an ephemeral UDP port) and shell hooks (`PreUp`, `PostUp`, `PreDown`, `PostDown`) are rejected.
+Allowed sections: `[Interface]`, `[Peer]`, `[TCPClientTunnel]`, `[UDPProxyTunnel]`, `[TCPServerTunnel]`, and `[UDPServerTunnel]`. All but `[Interface]` may be repeated.
+- `[Interface]` accepts `PrivateKey`, `Address`, `DNS`, and `MTU` (`576–65535`). `ListenPort` (WireGuard always uses an ephemeral UDP port) and shell hooks (`PreUp`, `PostUp`, `PreDown`, `PostDown`) are rejected.
 - `[Peer]` accepts `PublicKey`, `PresharedKey`, `Endpoint` (required; `hostname:port`, `IPv4:port`, or `[IPv6]:port`), `AllowedIPs`, and `PersistentKeepalive` (`0–65535`).
 - `[TCPClientTunnel]` and `[UDPProxyTunnel]` require a **numeric loopback** `BindAddress` (`127.0.0.0/8` or `[::1]`, port `1–65535`) and a **numeric** `Target` (`IPv4:port` or `[IPv6]:port`). `[UDPProxyTunnel]` also accepts `InactivityTimeout` (seconds).
+- `[TCPServerTunnel]` and `[UDPServerTunnel]` open a port to remote peers, see [Inbound Ports](#inbound-ports).
 - Optional top-level `WGConfig` must be a non-symlink relative path strictly inside `<configDir>` containing only `[Interface]` and `[Peer]` sections; its contents are validated and inlined into the private runtime snapshot. It cannot be nested or combined with `[Interface]`/`[Peer]` sections in `wireproxy.conf`.
 - Syntax is deliberately stricter than `wireproxy`'s own parser. Unknown directives, repeated directives within a section (use one comma-separated list), quoted directive names, non-ASCII characters outside comments, line continuations, inline `#`/`;` comments directly after a value without a preceding space or tab, and numbers or IPv4 octets with leading zeros are rejected. Section headers are the exception for comments: `[Interface]#comment` and `[Interface] ;comment` are both accepted. Errors name the line, never its content.
 - `$VAR` references are only expanded in `PrivateKey` and `PublicKey`; use the `WG_*` variables below for other fields.
@@ -79,6 +81,91 @@ PersistentKeepalive = 25
 # Target = 10.66.66.1:24454
 # InactivityTimeout = 60
 ```
+
+### Inbound Ports
+
+Each of these sections lets remote peers reach one local port. Add as many as you need, with any port. Nothing is specific to Java, Bedrock or voice chat, so **a mod that needs its own TCP or UDP port just gets one more section**:
+
+```ini
+[TCPServerTunnel]
+ListenPort = 8100
+Target = 127.0.0.1:8100
+
+[UDPServerTunnel]
+ListenPort = 30000
+Target = 127.0.0.1:30000
+InactivityTimeout = 60
+```
+
+- `ListenPort` (`1–65535`) is the port on every address in `[Interface] Address`. It is open inside the tunnel only, not on the host. Two sections of the same type cannot share a port, but a TCP and a UDP section can.
+- `Target` must be numeric loopback (`127.0.0.0/8` or `[::1]`), and not the `BindAddress` of a client tunnel.
+- `InactivityTimeout` (UDP only, `1–86400` seconds, default `60`) ends the session of a remote address that has stopped sending. It cannot be turned off.
+- `[Interface] Address` is required, and so is `AllowedIPs` in every `[Peer]`. It is the only filter for who can use the ports, so set it to the single address of the proxy, such as `10.10.0.1/32`. Prefixes shorter than `/8` (IPv4) or `/32` (IPv6) are rejected, and anything wider than one address is logged as a warning.
+- The log lists all open ports at every start. It warns if a TCP target is a common administration port, such as RCON (`25575`) or SSH.
+- `WG_BIND_ADDRESS` and `WG_TARGET` apply to outbound tunnels only. Inbound ports can only be opened in the config file.
+
+**Limits.** Each `[TCPServerTunnel]` can have 1024 connections, and each `[UDPServerTunnel]` can have 1024 sessions (one per remote IP and port). Every section has its own limit, so a new one takes nothing away from the others. At the limit, new connections and sessions are refused with a warning, and existing ones keep working. A session of a player who left still counts until `InactivityTimeout` is over. The limits are fixed in the bundled binary. Every UDP session needs a socket and up to 64 KiB of memory, which counts toward the limits of your container.
+
+**Local services see `127.0.0.1`, not the tunnel address.** Wherever a service asks for the address of a trusted proxy, enter `127.0.0.1` instead of `10.10.0.1`. Without PROXY protocol, all players share this address, so never ban it or limit connections per IP.
+
+> **Trusting `127.0.0.1` is only safe if nobody else can connect from there.** In a container with its own network, as with Pterodactyl, that is normally the case. On a shared host, or in a container with host networking, every local user can send forged PROXY protocol headers.
+
+**Inbound UDP needs the bundled binary.** wireproxy v1.1.3 and older silently ignore `[UDPServerTunnel]`. If `WIREPROXY_BIN` points to such a binary, the tunnel does not start, and the log tells why. Release JARs contain a [patched wireproxy](wireproxy/README.md) that supports it. The limits above apply to this binary only.
+
+### Backend for mc-proxy
+
+[mc-proxy](https://github.com/ike2117/mc-proxy) runs on a VPS and connects to this server through WireGuard. Follow its [deployment guide](https://github.com/ike2117/mc-proxy/blob/main/docs/DEPLOYMENT.md), but use this instead of `wg-quick` on the backend. The config of mc-proxy and of WireGuard on the VPS stays as described there.
+
+```ini
+[Interface]
+PrivateKey = <BACKEND_PRIVATE_KEY>
+Address = 10.10.0.2/32
+MTU = 1420
+
+[Peer]
+PublicKey = <PROXY_PUBLIC_KEY>
+Endpoint = <PROXY_PUBLIC_HOST>:51820
+AllowedIPs = 10.10.0.1/32
+PersistentKeepalive = 25
+
+# Java
+[TCPServerTunnel]
+ListenPort = 25566
+Target = 127.0.0.1:25566
+
+# Bedrock through Geyser needs TCP (signaling) and UDP (game)
+[TCPServerTunnel]
+ListenPort = 19132
+Target = 127.0.0.1:19132
+
+[UDPServerTunnel]
+ListenPort = 19132
+Target = 127.0.0.1:19132
+
+# Simple Voice Chat
+[UDPServerTunnel]
+ListenPort = 24454
+Target = 127.0.0.1:24454
+```
+
+Leave out what you do not use. Keep `InactivityTimeout` above `udp_session_timeout_secs` of mc-proxy (30 by default), so that this side does not end a session first.
+
+These settings differ from the mc-proxy guide, because connections arrive from `127.0.0.1`:
+
+| Software | Setting |
+| --- | --- |
+| Paper, Fabric, Forge, NeoForge | `server-ip=127.0.0.1` and `server-port=25566` in `server.properties`, so that nobody can go around the proxy |
+| Paper | `proxies.proxy-protocol: true` in `config/paper-global.yml`, as in the guide |
+| Velocity | `bind = "127.0.0.1:25566"` and `haproxy-protocol = true` in `velocity.toml` |
+| Mods that accept PROXY protocol | trust `127.0.0.1` |
+| Geyser | `127.0.0.1` in both `haproxy-protocol-whitelisted-ips` and `webrtc-proxy-protocol-relays`. Leave `bedrock.address` at `0.0.0.0`, because Geyser [does not support NetherNet on a loopback address](https://geysermc.org/wiki/geyser/nethernet-https/) |
+| Simple Voice Chat | `port=24454` and `bind_address=127.0.0.1` in `voicechat-server.properties`. If `bind_address` is empty, it listens on all addresses even with `server-ip=127.0.0.1` |
+
+Do not make port 19132 or any other of these ports reachable from outside, for example as a Pterodactyl allocation. Anyone could then go around the proxy.
+
+For another mod, add a section here and a route in mc-proxy: `[[udp_routes]]` for UDP. For TCP, mc-proxy only has routes for Java (`[routes]`) and NetherNet signaling (`[[signaling_routes]]`), so other TCP ports work only for programs that connect from the VPS itself.
+
+The tunnels were tested with two local WireGuard peers, but not yet with a real mc-proxy, Geyser or voice chat.
 
 ### Environment Variable Overrides (Docker / Pterodactyl)
 
@@ -111,18 +198,19 @@ For players without the permission, `/wireguard` and `/wg` are still forwarded t
 - `/wireguard start` — start `wireproxy` if stopped/unconfigured (gracefully validates config).
 - `/wireguard stop` — cleanly stop `wireproxy` without triggering watchdog auto-restart.
 - `/wireguard restart` — cleanly stop and restart `wireproxy`.
-- `/wireguard reload` — re-read `wireproxy.conf` + environment overrides, re-validate client-only rules, and restart or halt gracefully.
+- `/wireguard reload` — re-read `wireproxy.conf` + environment overrides, re-validate all rules, and restart or halt gracefully.
 
 ## Project Structure
 
 ```text
 wireguard-minecraft/
-├── core/        # Binary extraction, client-only config/env manager, subprocess watchdog, shared command handler
+├── core/        # Binary extraction, config/env manager, subprocess watchdog, shared command handler
 ├── fabric/      # Fabric & Quilt DedicatedServerModInitializer adapter
 ├── forge/       # Forge @Mod reflection-safe adapter (MC 1.18.2–1.21+)
 ├── neoforge/    # NeoForge @Mod reflection-safe adapter (MC 1.20.2–1.21+)
 ├── bukkit/      # Unified Bukkit/Spigot/Paper/Purpur/Folia JavaPlugin adapter
-└── velocity/    # Velocity 3.1.0+ proxy adapter (velocity-plugin.json)
+├── velocity/    # Velocity 3.1.0+ proxy adapter (velocity-plugin.json)
+└── wireproxy/   # Patch for the bundled wireproxy, with its origin and how to update it
 ```
 
 ## Build & Release Packaging
@@ -131,15 +219,17 @@ wireguard-minecraft/
 ```bash
 ./gradlew build
 ```
-Produces `build/libs/wireguard-minecraft-0.2.3-universal.jar` without downloading `wireproxy` archives (ideal for local dev & CI, or when using `WIREPROXY_BIN`).
+Produces `build/libs/wireguard-minecraft-0.2.3-universal.jar` without a `wireproxy` binary, and needs neither Go nor Git (ideal for local dev & CI, or when using `WIREPROXY_BIN`).
 
 ### Release Build with Bundled `wireproxy` Binaries
 ```bash
 ./gradlew build -PbundleWireProxy=true
-# Optionally pin a specific wireproxy release tag:
-./gradlew build -PbundleWireProxy=true -PwireproxyVersion=1.1.3
 ```
-The `fetchWireProxyBinaries` task downloads official `wireproxy` release archives (`linux-amd64`, `linux-arm64`, `windows-amd64`) from `windtf/wireproxy`, verifies archive SHA-256 checksums against `checksums.txt`, stages `/bin/<os>-<arch>/wireproxy(.exe)` + `.sha256` sidecars into the universal JAR, and `:verifyUniversalJar` verifies every descriptor, every bundled binary's SHA-256 against its packaged sidecar, zero stub leakage, and Java 17 classfile version (`<= 61`).
+This needs Git, Go 1.21 or newer, and network access. Go downloads the exact toolchain version that is pinned in `gradle.properties` if you have another one, and checks it against Go's checksum database.
+
+The `buildWireProxyBinaries` task fetches the pinned `wireproxy` commit, which Git verifies by its hash, and applies [`wireproxy/server-tunnels.patch`](wireproxy/README.md). It then builds `linux-amd64`, `linux-arm64` and `windows-amd64` with `CGO_ENABLED=0` and dependencies verified by `go.sum`, and stages `/bin/<os>-<arch>/wireproxy(.exe)` + `.sha256` sidecars into the universal JAR. `:verifyUniversalJar` verifies every descriptor, every bundled binary's SHA-256 against its packaged sidecar and that it contains the patch, zero stub leakage, and Java 17 classfile version (`<= 61`).
+
+`./gradlew testWireProxy` runs the Go tests of the patched `wireproxy`.
 
 ## Security Note
 

@@ -24,6 +24,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -515,6 +516,49 @@ class WireProxyManagerTest {
             assertNull(manager.status().configPath());
             manager.start();
             assertEquals(2, logger.errors.size());
+        }
+    }
+
+    /** A fake wireproxy whose config test ({@code -n}) rejects an invalid ListenPort only if it knows the section. */
+    private static String fakeWireProxy(boolean knowsUdpServerTunnel) {
+        return """
+            #!/bin/sh
+            if [ "$1" = "-n" ]; then
+              %s && grep -q 'ListenPort = invalid' "$3" && exit 1
+              exit 0
+            fi
+            exec sleep 30
+            """.formatted(knowsUdpServerTunnel);
+    }
+
+    @Test
+    void refusesBinariesThatWouldIgnoreUdpServerTunnels() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        String udpConf = VALID_CONF + "[UDPServerTunnel]\nListenPort = 24454\nTarget = 127.0.0.1:24454\n";
+        String tcpConf = VALID_CONF + "[TCPServerTunnel]\nListenPort = 25566\nTarget = 127.0.0.1:25566\n";
+
+        record Case(String script, String conf, WireProxyState expected) {}
+        for (Case c : List.of(
+            new Case(fakeWireProxy(false), udpConf, WireProxyState.FAILED),
+            new Case(fakeWireProxy(true), udpConf, WireProxyState.RUNNING),
+            new Case(fakeWireProxy(false), tcpConf, WireProxyState.RUNNING),
+            new Case("#!/bin/sh\nexit 1\n", udpConf, WireProxyState.FAILED)
+        )) {
+            RecordingLogger logger = new RecordingLogger();
+            try (WireProxyManager manager = scriptManager(c.script(), logger, Map.of(), Duration.ofSeconds(1))) {
+                Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), c.conf());
+                manager.start();
+                waitUntil(() -> manager.state() == c.expected(), 5000);
+                assertEquals(c.expected() == WireProxyState.FAILED, manager.status().pid() == -1L);
+                if (c.expected() == WireProxyState.FAILED) {
+                    assertTrue(manager.status().detailMessage().contains("[UDPServerTunnel]"));
+                    assertEquals(1, logger.errors.size());
+                }
+                assertTrue(logger.warns.stream().anyMatch(w -> w.startsWith("Inbound ports open")));
+            }
+            try (Stream<Path> files = Files.list(tempDir)) {
+                assertTrue(files.noneMatch(f -> f.getFileName().toString().contains("probe")));
+            }
         }
     }
 

@@ -27,3 +27,31 @@ jobs:
 
       - name: Build and test
         run: ./gradlew build --no-daemon
+
+  wireproxy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Read the pinned Go version
+        id: go
+        run: sed -n 's/^wireproxy_go_version=/version=/p' gradle.properties >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Test the patched wireproxy, then build and verify the JAR with bundled binaries
+        run: ./gradlew testWireProxy build -PbundleWireProxy=true --no-daemon

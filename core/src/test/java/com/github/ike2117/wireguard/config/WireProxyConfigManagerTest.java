@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -49,7 +50,7 @@ class WireProxyConfigManagerTest {
     }
 
     @Test
-    void firstRunGeneratesClientOnlyDefaultTemplateAndHaltsOnPlaceholders() throws Exception {
+    void firstRunGeneratesOutboundOnlyDefaultTemplateAndHaltsOnPlaceholders() throws Exception {
         WireProxyConfigManager manager = new WireProxyConfigManager(Map.of());
         WireProxyConfigManager.ResolutionResult result = manager.prepareConfig(tempDir);
 
@@ -181,23 +182,175 @@ class WireProxyConfigManagerTest {
     }
 
     @Test
-    void rejectsAllInboundProxyAndUnknownSections() throws Exception {
+    void rejectsProxyAndUnknownSections() throws Exception {
         String base = validDevice(FAKE_PRIV_KEY, FAKE_PEER_PUB);
 
         String[] forbiddenSections = {
-            "[TCPServerTunnel]\nListenPort = 25565\nTarget = 127.0.0.1:25565\n",
-            "[UDPServerTunnel]\nBindAddress = 127.0.0.1:25565\nTarget = 127.0.0.1:25565\n",
             "[Socks5]\nBindAddress = 127.0.0.1:1080\n",
             "[http]\nBindAddress = 127.0.0.1:8080\n",
             "[SNI]\nBindAddress = 127.0.0.1:443\n",
+            "[STDIOTunnel]\nTarget = 127.0.0.1:22\n",
+            "[Resolve]\nResolveStrategy = ipv4\n",
             "[CustomUnknown]\nKey = Value\n"
         };
 
         for (String extra : forbiddenSections) {
             WireProxyConfigManager.ResolutionResult res = prepare(base + extra, Map.of());
             assertFalse(res.configured(), "Must reject section: " + extra);
-            assertTrue(res.unconfiguredReason().contains("not allowed in client-only mode"), res.unconfiguredReason());
+            assertTrue(res.unconfiguredReason().contains("that is not allowed"), res.unconfiguredReason());
         }
+    }
+
+    /** The backend side of mc-proxy, plus ports of two other mods. */
+    private static final String SERVER_TUNNELS = """
+        [TCPServerTunnel]
+        ListenPort = 25566
+        Target = 127.0.0.1:25566
+
+        [TCPServerTunnel]
+        ListenPort = 19132
+        Target = 127.0.0.1:19132
+
+        [UDPServerTunnel]
+        ListenPort = 19132
+        Target = 127.0.0.1:19132
+        InactivityTimeout = 90
+
+        [UDPServerTunnel]
+        ListenPort = 24454
+        Target = [::1]:24454
+        InactivityTimeout = 60
+
+        [TCPServerTunnel]
+        ListenPort = 8100
+        Target = 127.0.0.2:8123
+
+        [UDPServerTunnel]
+        ListenPort = 30000
+        Target = 127.0.0.1:30001
+        InactivityTimeout = 60
+        """;
+
+    private static String inboundDevice(String allowedIps) {
+        return validDevice(FAKE_PRIV_KEY, FAKE_PEER_PUB).replace("AllowedIPs = 10.66.66.0/24\n", allowedIps) + "\n";
+    }
+
+    @Test
+    void rendersAnyNumberOfServerTunnelsAndReportsTheOpenPorts() throws Exception {
+        String device = inboundDevice("AllowedIPs = 10.10.0.1/32\n");
+        WireProxyConfigManager.ResolutionResult result = prepare(device + SERVER_TUNNELS, Map.of());
+
+        assertTrue(result.configured(), result.unconfiguredReason());
+        assertTrue(result.usesUdpServerTunnel());
+        assertEquals(device + SERVER_TUNNELS, Files.readString(result.effectiveConfigPath()));
+        assertEquals(
+            List.of("Inbound ports open to the addresses in [Peer] AllowedIPs: TCP 25566 -> 127.0.0.1:25566, "
+                + "TCP 19132 -> 127.0.0.1:19132, UDP 19132 -> 127.0.0.1:19132, UDP 24454 -> [::1]:24454, "
+                + "TCP 8100 -> 127.0.0.2:8123, UDP 30000 -> 127.0.0.1:30001"),
+            result.warnings()
+        );
+
+        WireProxyConfigManager.ResolutionResult tcpOnly =
+            prepare(device + "[TCPServerTunnel]\nListenPort = 1\nTarget = 127.0.0.1:1\n", Map.of());
+        assertTrue(tcpOnly.configured());
+        assertFalse(tcpOnly.usesUdpServerTunnel());
+        assertTrue(prepare(device, Map.of()).warnings().isEmpty());
+    }
+
+    @Test
+    void udpServerTunnelsAlwaysExpire() throws Exception {
+        String udp = inboundDevice("AllowedIPs = 10.10.0.1/32\n")
+            + "[UDPServerTunnel]\nListenPort = 24454\nTarget = 127.0.0.1:24454\n";
+        assertTrue(Files.readString(prepare(udp, Map.of()).effectiveConfigPath()).endsWith("InactivityTimeout = 60\n"));
+        assertTrue(prepare(udp + "InactivityTimeout = 86400\n", Map.of()).configured());
+        for (String timeout : new String[] { "0", "-1", "86401", "never", "" }) {
+            assertRejected(udp + "InactivityTimeout = " + timeout + "\n", "InactivityTimeout");
+        }
+    }
+
+    @Test
+    void serverTunnelsOnlyForwardFromValidPortsToNumericLoopback() throws Exception {
+        String device = inboundDevice("AllowedIPs = 10.10.0.1/32\n");
+        for (String section : new String[] { "[TCPServerTunnel]\n", "[UDPServerTunnel]\n" }) {
+            for (String target : new String[] {
+                "0.0.0.0:25566", "10.10.0.2:25566", "192.168.1.5:25566", "169.254.169.254:80", "localhost:25566",
+                "$TARGET", "[::]:25566", "[::ffff:127.0.0.1]:25566", "127.0.0.1", "127.0.0.1:0", "127.1:25566", ""
+            }) {
+                assertRejected(device + section + "ListenPort = 25566\nTarget = " + target + "\n", "Target");
+            }
+            assertRejected(device + section + "ListenPort = 25566\n", "Target");
+            for (String port : new String[] { "0", "65536", "025566", "-1", "$PORT", "" }) {
+                assertRejected(device + section + "ListenPort = " + port + "\nTarget = 127.0.0.1:1\n", "ListenPort");
+            }
+            assertRejected(device + section + "Target = 127.0.0.1:1\n", "ListenPort");
+            assertRejected(
+                device + section + "ListenPort = 1\nTarget = 127.0.0.1:1\nBindAddress = 127.0.0.1:1\n", "not supported"
+            );
+        }
+        assertRejected(
+            device + "[TCPServerTunnel]\nListenPort = 1\nTarget = 127.0.0.1:1\nInactivityTimeout = 5\n", "not supported"
+        );
+        assertRejected(device + "[TCPClientTunnel]\nListenPort = 1\n", "ListenPort");
+        assertRejected(
+            device.replace("[Interface]\n", "[Interface]\nListenPort = 51820\n") + SERVER_TUNNELS, "ListenPort"
+        );
+    }
+
+    @Test
+    void serverTunnelsRequireNarrowAllowedIps() throws Exception {
+        assertRejected(inboundDevice("") + SERVER_TUNNELS, "AllowedIPs is required");
+        for (String broad : new String[] {
+            "0.0.0.0/0", "::/0", "0.0.0.0/1, 128.0.0.0/1", "10.10.0.1/32, 10.0.0.0/7", "fd00::/8"
+        }) {
+            assertRejected(inboundDevice("AllowedIPs = " + broad + "\n") + SERVER_TUNNELS, "too broad");
+        }
+        // The rules apply to every peer, and only together with server tunnels.
+        String secondPeer = "[Peer]\nPublicKey = " + FAKE_PSK + "\nEndpoint = 198.51.100.11:51820\n";
+        assertRejected(inboundDevice("AllowedIPs = 10.10.0.1/32\n") + secondPeer + SERVER_TUNNELS, "AllowedIPs is required");
+        assertTrue(prepare(inboundDevice("AllowedIPs = 0.0.0.0/0\n"), Map.of()).configured());
+
+        WireProxyConfigManager.ResolutionResult subnet =
+            prepare(inboundDevice("AllowedIPs = 10.10.0.0/24, fd00::1/128\n") + SERVER_TUNNELS, Map.of());
+        assertTrue(subnet.configured());
+        assertEquals(2, subnet.warnings().size());
+        assertTrue(subnet.warnings().get(1).contains("10.10.0.0/24"));
+
+        assertRejected(
+            inboundDevice("AllowedIPs = 10.10.0.1/32\n").replace("Address = 10.66.66.2/32\n", "") + SERVER_TUNNELS,
+            "Address is required"
+        );
+    }
+
+    @Test
+    void rejectsServerTunnelConflictsAndWarnsAboutAdminPorts() throws Exception {
+        String device = inboundDevice("AllowedIPs = 10.10.0.1/32\n");
+        for (String section : new String[] { "[TCPServerTunnel]\n", "[UDPServerTunnel]\n" }) {
+            String tunnel = section + "ListenPort = 25566\nTarget = 127.0.0.1:";
+            assertRejected(device + tunnel + "1\n" + tunnel + "2\n", "more than one section");
+            String client = section.startsWith("[TCP") ? "[TCPClientTunnel]\n" : "[UDPProxyTunnel]\n";
+            String bind = "BindAddress = 127.0.0.1:1\nTarget = 10.10.0.1:1\n";
+            assertRejected(device + tunnel + "1\n" + client + bind, "client tunnel");
+            assertTrue(prepare(device + tunnel + "2\n" + client + bind, Map.of()).configured());
+        }
+
+        List<String> warnings =
+            prepare(device + "[TCPServerTunnel]\nListenPort = 1\nTarget = 127.0.0.1:25575\n", Map.of()).warnings();
+        assertEquals(2, warnings.size());
+        assertTrue(warnings.get(1).contains("25575"));
+    }
+
+    @Test
+    void tunnelOverridesNeverTouchServerTunnels() throws Exception {
+        WireProxyConfigManager.ResolutionResult result = prepare(
+            inboundDevice("AllowedIPs = 10.10.0.1/32\n") + SERVER_TUNNELS,
+            Map.of(
+                WireProxyConfigManager.ENV_BIND_ADDRESS, "127.0.0.1:4000",
+                WireProxyConfigManager.ENV_TARGET, "10.10.0.1:4000"
+            )
+        );
+        String snapshot = Files.readString(result.effectiveConfigPath());
+        assertTrue(snapshot.contains("[TCPClientTunnel]\nBindAddress = 127.0.0.1:4000\nTarget = 10.10.0.1:4000\n"));
+        assertTrue(snapshot.endsWith(SERVER_TUNNELS));
     }
 
     @Test
