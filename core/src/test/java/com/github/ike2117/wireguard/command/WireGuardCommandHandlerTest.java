@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.github.ike2117.wireguard.TunnelRtt;
 import com.github.ike2117.wireguard.WireProxyManager;
 import com.github.ike2117.wireguard.WireProxyState;
 import com.github.ike2117.wireguard.binary.BinaryExtractor;
@@ -20,6 +21,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Assumptions;
@@ -84,14 +87,15 @@ class WireGuardCommandHandlerTest {
         )) {
             WireGuardCommandHandler handler = new WireGuardCommandHandler(p, manager, Runnable::run);
 
-            assertEquals(List.of("start", "stop", "restart", "status", "reload"), handler.tabComplete(new String[0]));
+            assertEquals(List.of("start", "stop", "restart", "status", "reload", "rtt"), handler.tabComplete(new String[0]));
             assertEquals(List.of("start", "stop", "status"), handler.tabComplete(new String[] { "st" }));
             assertEquals(List.of("restart", "reload"), handler.tabComplete(new String[] { "re" }));
             assertEquals(List.of(), handler.tabComplete(new String[] { "status", "extra" }));
 
             List<String> replies = new ArrayList<>();
             handler.execute(new String[] { "unknown" }, replies::add);
-            assertEquals(List.of(WireGuardCommandHandler.USAGE), replies);
+            assertEquals(
+                List.of("Usage: /wireguard <command>", "  start, stop, restart, status, reload, rtt"), replies);
         }
     }
 
@@ -113,12 +117,12 @@ class WireGuardCommandHandlerTest {
             List<String> startReplies = new ArrayList<>();
             handler.execute(new String[] { "start" }, startReplies::add);
             assertEquals(WireProxyState.UNCONFIGURED, manager.state());
-            assertTrue(startReplies.stream().anyMatch(m -> m.contains("configuration incomplete")));
+            assertTrue(startReplies.stream().anyMatch(m -> m.contains("not configured")));
 
             List<String> reloadReplies = new ArrayList<>();
             handler.execute(new String[] { "reload" }, reloadReplies::add);
             assertEquals(WireProxyState.UNCONFIGURED, manager.state());
-            assertTrue(reloadReplies.stream().anyMatch(m -> m.contains("halted gracefully")));
+            assertTrue(reloadReplies.stream().anyMatch(m -> m.contains("not configured")));
         }
     }
 
@@ -155,24 +159,20 @@ class WireGuardCommandHandlerTest {
             long firstPid = manager.status().pid();
             assertTrue(firstPid > 0);
 
-            // status must include state=RUNNING with process-only note, pid, binary, config, and NEVER leak secret key
+            // status never leaks the secret key
             List<String> replies = new ArrayList<>();
             handler.execute(new String[] { "status" }, replies::add);
-            assertEquals(1, replies.size());
-            String statusLine = replies.get(0);
-            assertTrue(statusLine.contains("state=RUNNING"));
-            assertTrue(statusLine.contains("handshake not verified"));
-            assertTrue(statusLine.contains("pid=" + firstPid));
-            assertTrue(statusLine.contains("binary="));
-            assertTrue(statusLine.contains("config="));
-            assertFalse(statusLine.contains(SECRET_KEY));
             String publicKey = Files.readString(tempDir.resolve("wireguard.pub")).strip();
-            assertTrue(statusLine.contains("publicKey=" + publicKey), statusLine);
+            assertEquals("WireGuard (test-cmd): running", replies.get(0));
+            // The fake binary never answers, and nothing waits for it.
+            assertTrue(replies.get(1).startsWith("  Process: PID " + firstPid + ", up "), replies.toString());
+            assertEquals(List.of("  Public key:", publicKey, "Tunnel: checking..."), replies.subList(2, replies.size()));
+            assertFalse(replies.toString().contains(SECRET_KEY));
 
             // duplicate start reports already active
             replies.clear();
             handler.execute(new String[] { "start" }, replies::add);
-            assertTrue(replies.get(0).contains("already active"));
+            assertTrue(replies.get(0).contains("already running"));
 
             // restart spawns a fresh PID
             replies.clear();
@@ -187,7 +187,7 @@ class WireGuardCommandHandlerTest {
             replies.clear();
             handler.execute(new String[] { "reload" }, replies::add);
             assertEquals(WireProxyState.UNCONFIGURED, manager.state());
-            assertTrue(replies.stream().anyMatch(m -> m.contains("halted gracefully")));
+            assertTrue(replies.stream().anyMatch(m -> m.contains("not configured")));
 
             // Restore valid config, reload back to RUNNING, then stop cleanly even if reply throws
             Files.writeString(confFile, VALID_CONF, StandardCharsets.UTF_8);
@@ -204,6 +204,134 @@ class WireGuardCommandHandlerTest {
             replies.clear();
             handler.execute(new String[] { "stop" }, replies::add);
             assertTrue(replies.get(0).contains("already stopped"));
+        }
+    }
+
+    @Test
+    void responseIsTrueEvenIfTheLastReplyComesJustBeforeTheEnd() {
+        List<String> responses = new ArrayList<>();
+        List<String> log = new ArrayList<>();
+        CompletableFuture<Void> end = new CompletableFuture<>();
+        SingleResponse.run(responses::add, log::add, reply -> {
+            reply.accept("WireGuard is already stopped.");
+            return end; // A worker completes it a moment after the reply.
+        });
+        end.complete(null);
+        assertEquals(List.of("WireGuard is already stopped.\n" + SingleResponse.MAY_CONTINUE), responses);
+        assertFalse(responses.get(0).toLowerCase().contains("not finished"), responses.get(0));
+        assertEquals(List.of(), log);
+
+        responses.clear();
+        SingleResponse.run(responses::add, log::add, reply -> {
+            reply.accept("WireGuard is already stopped.");
+            return end;
+        });
+        assertEquals(List.of("WireGuard is already stopped."), responses);
+    }
+
+    private static TunnelRtt rtt(TunnelRtt.Kind kind, String peer, long ageSeconds) {
+        return new TunnelRtt(kind, peer, "", "", System.nanoTime() - TimeUnit.SECONDS.toNanos(ageSeconds));
+    }
+
+    @Test
+    void tunnelIsOnlyCalledConnectedIfThePeerAnsweredNow() {
+        TunnelRtt ping = rtt(TunnelRtt.Kind.PING, "peer(a)", 0);
+        TunnelRtt handshake = rtt(TunnelRtt.Kind.HANDSHAKE, "peer(b)", 9);
+        TunnelRtt silent = rtt(TunnelRtt.Kind.UNREACHABLE, "peer(c)", 0);
+        TunnelRtt own = rtt(TunnelRtt.Kind.IGNORED, "peer(f)", 0);
+        assertEquals(
+            List.of("Tunnel: peer has this server's own key"), WireGuardCommandHandler.formatTunnel(List.of(own)));
+        assertEquals(
+            List.of("Tunnel: 1 of 3 peers connected", "  peer(c): is not replying", "  peer(f): has this server's own key"),
+            WireGuardCommandHandler.formatTunnel(List.of(ping, silent, own)));
+        TunnelRtt past = rtt(TunnelRtt.Kind.ESTIMATE, "peer(d)", 5);
+        TunnelRtt longPast = rtt(TunnelRtt.Kind.ESTIMATE, "peer(e)", 11_650);
+        assertEquals(List.of("Tunnel: connected"), WireGuardCommandHandler.formatTunnel(List.of(ping)));
+        assertEquals(List.of("Tunnel: connected"), WireGuardCommandHandler.formatTunnel(List.of(handshake)));
+        assertEquals(
+            List.of("Tunnel: connected (2 peers)"), WireGuardCommandHandler.formatTunnel(List.of(ping, handshake)));
+        assertEquals(List.of("Tunnel: peer is not replying"), WireGuardCommandHandler.formatTunnel(List.of(silent)));
+        assertEquals(
+            List.of("Tunnel: 1 of 2 peers connected", "  peer(c): is not replying"),
+            WireGuardCommandHandler.formatTunnel(List.of(ping, silent)));
+        assertEquals(
+            List.of("Tunnel: no live check", "  last handshake 5s ago"),
+            WireGuardCommandHandler.formatTunnel(List.of(past)));
+        assertEquals(
+            List.of("Tunnel: no live check", "  peer(d): last handshake 5s ago", "  peer(e): last handshake 3h 14m ago"),
+            WireGuardCommandHandler.formatTunnel(List.of(past, longPast)));
+    }
+
+    @Test
+    void statusAndRttReportWhatWireproxyMeasures() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), VALID_CONF);
+        Path answer = tempDir.resolve("answer");
+        byte[] binary = """
+            #!/bin/sh
+            while read -r id; do
+              while [ ! -e '%s' ]; do sleep 0.02; done
+              echo "rtt $id icmp peer(a) 10.10.0.1 2.8 3.0 3.2"
+              echo "rtt $id unreachable peer(b)"
+              echo "rtt $id done"
+            done
+            """.formatted(answer).getBytes(StandardCharsets.UTF_8);
+        WireGuardPlatform p = platform(tempDir);
+        try (WireProxyManager manager = new WireProxyManager(
+            p,
+            new BinaryExtractor(r -> r.endsWith(".sha256") ? null : new ByteArrayInputStream(binary)),
+            new WireProxyConfigManager(Map.of()),
+            HostPlatform.detect(),
+            Map.of(),
+            List.of(Duration.ofMillis(50)),
+            Duration.ofSeconds(10),
+            Duration.ofSeconds(1)
+        )) {
+            WireGuardCommandHandler handler = new WireGuardCommandHandler(p, manager, Runnable::run);
+            manager.start();
+            waitUntil(() -> manager.state() == WireProxyState.RUNNING, 3000);
+
+            List<String> replies = new CopyOnWriteArrayList<>();
+            handler.execute(new String[] { "status" }, replies::add);
+            assertEquals("Tunnel: checking...", replies.get(replies.size() - 1));
+            int before = replies.size();
+            Files.createFile(answer);
+            waitUntil(() -> replies.size() == before + 2, 5000);
+            List<String> tunnel = List.of("Tunnel: 1 of 2 peers connected", "  peer(b): is not replying");
+            assertEquals(tunnel, replies.subList(before, before + 2));
+
+            // RCON cannot get this result later.
+            Files.delete(answer);
+            manager.reload();
+            waitUntil(() -> manager.state() == WireProxyState.RUNNING, 3000);
+            List<String> responses = new ArrayList<>();
+            List<String> log = new CopyOnWriteArrayList<>();
+            SingleResponse.run(responses::add, log::add, reply -> handler.execute(new String[] { "status" }, reply));
+            assertEquals(1, responses.size());
+            assertTrue(responses.get(0).startsWith("WireGuard (test-cmd): running\n  Process: PID "), responses.get(0));
+            assertTrue(responses.get(0).endsWith("\nTunnel: checking...\n" + SingleResponse.MAY_CONTINUE), responses.get(0));
+            Files.createFile(answer);
+            waitUntil(() -> log.size() == 2, 5000);
+            assertEquals(tunnel, log);
+            SingleResponse.run(responses::add, log::add, reply -> handler.execute(new String[] { "status" }, reply));
+            assertTrue(responses.get(1).endsWith("\n" + String.join("\n", tunnel)), responses.get(1));
+            assertEquals(2, log.size());
+
+            // The result is still recent, so there is nothing to wait for.
+            replies.clear();
+            handler.execute(new String[] { "status" }, replies::add);
+            assertFalse(replies.contains("Tunnel: checking..."));
+            assertEquals(tunnel, replies.subList(replies.size() - 2, replies.size()));
+
+            replies.clear();
+            handler.execute(new String[] { "rtt" }, replies::add);
+            assertEquals(List.of(
+                "Tunnel RTT (2 peers):",
+                "  peer(a): 3.0 ms avg",
+                "    2.8-3.2 ms, ping 10.10.0.1",
+                "  peer(b): unreachable",
+                "    no ping or handshake reply"
+            ), replies);
         }
     }
 
@@ -227,7 +355,7 @@ class WireGuardCommandHandlerTest {
         handler.execute(new String[] { "stop" }, replies::add);
         queue.forEach(Runnable::run);
         assertEquals(WireProxyState.STOPPED, manager.state());
-        assertTrue(replies.stream().anyMatch(m -> m.contains("stopped cleanly")), replies.toString());
+        assertTrue(replies.stream().anyMatch(m -> m.equals("WireGuard stopped.")), replies.toString());
 
         WireGuardCommandHandler closedHandler = new WireGuardCommandHandler(p, manager);
         closedHandler.close();

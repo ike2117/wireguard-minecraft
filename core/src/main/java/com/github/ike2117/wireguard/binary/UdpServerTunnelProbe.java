@@ -36,16 +36,24 @@ public final class UdpServerTunnelProbe {
 
     private UdpServerTunnelProbe() {}
 
+    /** Returns the path of a binary after checking that it may be run. */
+    @FunctionalInterface
+    public interface VerifiedBinary {
+        Path verify() throws IOException;
+    }
+
     /**
+     * @param binary asked before each run, since the binary may have changed during the one before
      * @param workDir writable directory for a temporary config file
      * @throws IOException if the binary cannot be run or rejects even a valid config
      */
-    public static boolean isSupported(Path binary, Path workDir) throws IOException, InterruptedException {
-        if (acceptsListenPort(binary, workDir, "invalid")) {
+    public static boolean isSupported(VerifiedBinary binary, Path workDir) throws IOException, InterruptedException {
+        if (acceptsListenPort(binary.verify(), workDir, "invalid")) {
             return false;
         }
-        if (!acceptsListenPort(binary, workDir, "1")) {
-            throw new IOException("could not check whether wireproxy supports [UDPServerTunnel]: " + binary);
+        Path verified = binary.verify();
+        if (!acceptsListenPort(verified, workDir, "1")) {
+            throw new IOException("could not check whether wireproxy supports [UDPServerTunnel]: " + verified);
         }
         return true;
     }

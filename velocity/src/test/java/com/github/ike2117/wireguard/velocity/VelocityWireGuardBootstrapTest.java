@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.junit.jupiter.api.BeforeAll;
@@ -152,21 +153,21 @@ class VelocityWireGuardBootstrapTest {
         VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(proxyServer, null, tempDir, support, handler);
 
         bootstrap.onProxyInitialize(new ProxyInitializeEvent());
-        assertTrue(cm.registeredCommand instanceof SimpleCommand);
-        assertEquals(List.of("wireguard", "wg"), cm.registeredAliases);
+        assertTrue(cm.registeredCommand instanceof VelocityRttCommand);
+        assertEquals(List.of("wireguard", "wg", "rtt"), cm.registeredAliases);
 
         // Idempotent second initialize does not double-register.
         bootstrap.onProxyInitialize(new ProxyInitializeEvent());
-        assertEquals(1, cm.registerCalls);
+        assertEquals(2, cm.registerCalls);
 
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
         assertEquals(WireProxyState.STOPPED, support.manager().state());
-        assertEquals(List.of("wireguard", "wg"), cm.unregisteredAliases);
+        assertEquals(List.of("wireguard", "wg", "rtt"), cm.unregisteredAliases);
         assertEquals(Set.of(), cm.commandNodes);
 
         // Idempotent second shutdown does not double-unregister.
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
-        assertEquals(List.of("wireguard", "wg"), cm.unregisteredAliases);
+        assertEquals(List.of("wireguard", "wg", "rtt"), cm.unregisteredAliases);
     }
 
     @Test
@@ -180,10 +181,10 @@ class VelocityWireGuardBootstrapTest {
         lazy.onProxyInitialize(new ProxyInitializeEvent());
         assertNotNull(lazy.support());
         assertNotNull(lazy.commandHandler());
-        assertEquals(List.of("wireguard", "wg"), cm.registeredAliases);
+        assertEquals(List.of("wireguard", "wg", "rtt"), cm.registeredAliases);
         lazy.onProxyShutdown(new ProxyShutdownEvent());
         assertEquals(WireProxyState.STOPPED, lazy.support().manager().state());
-        assertEquals(List.of("wireguard", "wg"), cm.unregisteredAliases);
+        assertEquals(List.of("wireguard", "wg", "rtt"), cm.unregisteredAliases);
 
         FakeCommandManager cm2 = new FakeCommandManager();
         VelocityWireGuardBootstrap earlyShutdown = new VelocityWireGuardBootstrap(
@@ -208,10 +209,10 @@ class VelocityWireGuardBootstrapTest {
         VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(proxyServer, null, tempDir, support, handler);
 
         bootstrap.onProxyInitialize(new ProxyInitializeEvent());
-        assertEquals(List.of("wireguard"), cm.registeredAliases);
+        assertEquals(List.of("wireguard", "rtt"), cm.registeredAliases);
 
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
-        assertEquals(List.of("wireguard"), cm.unregisteredAliases);
+        assertEquals(List.of("wireguard", "rtt"), cm.unregisteredAliases);
         assertFalse(cm.unregisteredAliases.contains("wg"));
 
         FakeCommandManager cmBothTaken = new FakeCommandManager();
@@ -221,7 +222,7 @@ class VelocityWireGuardBootstrapTest {
             createProxyServerProxy(cmBothTaken.proxy()), null, tempDir
         );
         skipped.onProxyInitialize(new ProxyInitializeEvent());
-        assertEquals(0, cmBothTaken.registerCalls);
+        assertEquals(List.of("rtt"), cmBothTaken.registeredAliases);
         skipped.onProxyShutdown(new ProxyShutdownEvent());
     }
 
@@ -234,10 +235,10 @@ class VelocityWireGuardBootstrapTest {
         );
 
         bootstrap.onProxyInitialize(new ProxyInitializeEvent());
-        assertEquals(List.of("wg"), cm.registeredAliases);
+        assertEquals(List.of("wg", "rtt"), cm.registeredAliases);
 
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
-        assertEquals(List.of("wg"), cm.unregisteredAliases);
+        assertEquals(List.of("wg", "rtt"), cm.unregisteredAliases);
         assertEquals(Set.of("wireguard"), cm.commandNodes, "The other plugin's command must survive");
     }
 
@@ -246,7 +247,7 @@ class VelocityWireGuardBootstrapTest {
         FakeCommandManager cm = new FakeCommandManager();
         initializeAndShutdownWithFailure(cm, RegisterFailure.BEFORE_NODES, Set.of());
 
-        assertEquals(List.of(), cm.unregisteredAliases);
+        assertEquals(List.of("rtt"), cm.unregisteredAliases);
         assertEquals(Set.of(), cm.commandNodes);
     }
 
@@ -256,7 +257,7 @@ class VelocityWireGuardBootstrapTest {
         initializeAndShutdownWithFailure(cm, RegisterFailure.AFTER_FIRST_NODE, Set.of("wireguard"));
 
         // Cleanup is best-effort: without published metadata, ownership of the node cannot be proven.
-        assertEquals(List.of(), cm.unregisteredAliases);
+        assertEquals(List.of("rtt"), cm.unregisteredAliases);
         assertEquals(Set.of("wireguard"), cm.commandNodes);
     }
 
@@ -265,7 +266,7 @@ class VelocityWireGuardBootstrapTest {
         FakeCommandManager cm = new FakeCommandManager();
         initializeAndShutdownWithFailure(cm, RegisterFailure.AFTER_METADATA, Set.of("wireguard", "wg"));
 
-        assertEquals(List.of("wireguard", "wg"), cm.unregisteredAliases);
+        assertEquals(List.of("wireguard", "wg", "rtt"), cm.unregisteredAliases);
         assertEquals(Set.of(), cm.commandNodes);
         assertEquals(Map.of(), cm.commandMetas);
     }
@@ -277,9 +278,11 @@ class VelocityWireGuardBootstrapTest {
             createProxyServerProxy(cm.proxy()), null, tempDir
         );
         bootstrap.onProxyInitialize(new ProxyInitializeEvent());
-        assertEquals(1, cm.registerCalls);
+        assertEquals(2, cm.registerCalls, "/rtt is registered on its own");
         assertNotNull(bootstrap.commandHandler());
-        assertEquals(nodesAfterInit, cm.commandNodes);
+        Set<String> expectedNodes = new HashSet<>(nodesAfterInit);
+        expectedNodes.add("rtt");
+        assertEquals(expectedNodes, cm.commandNodes);
 
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
         assertEquals(WireProxyState.STOPPED, bootstrap.support().manager().state());
@@ -301,7 +304,7 @@ class VelocityWireGuardBootstrapTest {
         cm.commandMetas.put("wg", replacement);
 
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
-        assertEquals(List.of("wireguard"), cm.unregisteredAliases);
+        assertEquals(List.of("wireguard", "rtt"), cm.unregisteredAliases);
         assertEquals(Set.of("wg"), cm.commandNodes, "The replacement command must survive");
         assertSame(replacement, cm.commandMetas.get("wg"));
     }
@@ -316,7 +319,7 @@ class VelocityWireGuardBootstrapTest {
         cm.unregisterFailureAlias = "wireguard";
 
         bootstrap.onProxyShutdown(new ProxyShutdownEvent());
-        assertEquals(List.of("wg"), cm.unregisteredAliases);
+        assertEquals(List.of("wg", "rtt"), cm.unregisteredAliases);
         assertEquals(Set.of("wireguard"), cm.commandNodes);
         assertEquals(WireProxyState.STOPPED, bootstrap.support().manager().state());
     }
@@ -383,31 +386,30 @@ class VelocityWireGuardBootstrapTest {
 
             // Empty args defaults to status
             command.execute(invocation(adminSource));
-            assertTrue(adminReplies.stream().anyMatch(m -> m.contains("WireGuard [velocity]")));
+            assertTrue(adminReplies.stream().anyMatch(m -> m.contains("WireGuard (velocity)")));
 
             // 1. status
             adminReplies.clear();
             command.execute(invocation(adminSource, "status"));
-            assertEquals(1, adminReplies.size());
-            assertTrue(adminReplies.get(0).contains("WireGuard [velocity]"));
+            assertEquals(List.of("WireGuard (velocity): stopped"), adminReplies);
 
             // 2. start (placeholder config -> UNCONFIGURED gracefully)
             adminReplies.clear();
             command.execute(invocation(adminSource, "start"));
             assertEquals(WireProxyState.UNCONFIGURED, support.manager().state());
-            assertTrue(adminReplies.stream().anyMatch(m -> m.contains("configuration incomplete")));
+            assertTrue(adminReplies.stream().anyMatch(m -> m.contains("not configured")));
 
             // 3. reload (placeholder config -> halted gracefully)
             adminReplies.clear();
             command.execute(invocation(adminSource, "reload"));
             assertEquals(WireProxyState.UNCONFIGURED, support.manager().state());
-            assertTrue(adminReplies.stream().anyMatch(m -> m.contains("halted gracefully")));
+            assertTrue(adminReplies.stream().anyMatch(m -> m.equals("WireGuard stopped: not configured.")));
 
             // 4. restart (placeholder config -> stopped/not restarted gracefully)
             adminReplies.clear();
             command.execute(invocation(adminSource, "restart"));
             assertEquals(WireProxyState.UNCONFIGURED, support.manager().state());
-            assertTrue(adminReplies.stream().anyMatch(m -> m.contains("configuration incomplete")));
+            assertTrue(adminReplies.stream().anyMatch(m -> m.contains("not configured")));
 
             // 5. stop
             adminReplies.clear();
@@ -418,12 +420,12 @@ class VelocityWireGuardBootstrapTest {
             // Unknown subcommand returns usage
             adminReplies.clear();
             command.execute(invocation(adminSource, "invalid"));
-            assertEquals(List.of(WireGuardCommandHandler.USAGE), adminReplies);
+            assertEquals(List.of(WireGuardCommandHandler.USAGE, "  start, stop, restart, status, reload, rtt"), adminReplies);
 
             // Usage names the alias that was actually invoked
             adminReplies.clear();
             command.execute(invocationAs("wg", adminSource, "invalid"));
-            assertEquals(List.of("Usage: /wg <start|stop|restart|status|reload>"), adminReplies);
+            assertEquals(List.of("Usage: /wg <command>", "  start, stop, restart, status, reload, rtt"), adminReplies);
         } finally {
             support.close();
         }
@@ -461,9 +463,105 @@ class VelocityWireGuardBootstrapTest {
             assertFalse(warnLogs.isEmpty());
             for (String line : warnLogs) {
                 assertFalse(line.contains(tempDir.toString()), "Warning log must not leak config paths");
-                assertFalse(line.contains("WireGuard [velocity]"), "Warning log must not leak command output");
+                assertFalse(line.contains("WireGuard (velocity)"), "Warning log must not leak command output");
                 assertFalse(line.contains("wireproxy.conf"), "Warning log must not leak config filenames");
             }
+        } finally {
+            support.close();
+        }
+    }
+
+    @Test
+    void rttIsSkippedWhenTakenWithoutAffectingWireguard() {
+        FakeCommandManager cm = new FakeCommandManager();
+        cm.registerForeign("rtt");
+        VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(
+            createProxyServerProxy(cm.proxy()), null, tempDir
+        );
+        bootstrap.onProxyInitialize(new ProxyInitializeEvent());
+        assertEquals(List.of("wireguard", "wg"), cm.registeredAliases);
+        bootstrap.onProxyShutdown(new ProxyShutdownEvent());
+        assertEquals(Set.of("rtt"), cm.commandNodes, "The other plugin's command must survive");
+    }
+
+    /** A player whose permissions are {@code UNDEFINED} unless given. */
+    private static Player createPlayer(String name, long ping, Map<String, Tristate> permissions, List<String> replies) {
+        return (Player) Proxy.newProxyInstance(
+            VelocityWireGuardBootstrapTest.class.getClassLoader(),
+            new Class<?>[] {Player.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getUsername" -> name;
+                case "getUniqueId" -> new java.util.UUID(0, name.hashCode());
+                case "getPing" -> ping;
+                case "getPermissionValue" -> permissions.getOrDefault((String) args[0], Tristate.UNDEFINED);
+                case "hasPermission" -> permissions.get((String) args[0]) == Tristate.TRUE;
+                case "sendMessage" -> {
+                    replies.add(PlainTextComponentSerializer.plainText().serialize((Component) args[0]));
+                    yield null;
+                }
+                default -> null;
+            }
+        );
+    }
+
+    @Test
+    void rttIsOpenToAllPlayersButShowsMoreOnlyWithPermission() {
+        List<String> replies = new ArrayList<>();
+        Player alex = createPlayer("Alex", 58, Map.of(), replies);
+        AtomicInteger enumerations = new AtomicInteger();
+        Player joining = createPlayer("Joining", -1, Map.of(), replies);
+        ProxyServer proxyServer = (ProxyServer) Proxy.newProxyInstance(
+            VelocityWireGuardBootstrapTest.class.getClassLoader(),
+            new Class<?>[] {ProxyServer.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getPlayer" -> "alex".equalsIgnoreCase((String) args[0])
+                    ? java.util.Optional.of(alex) : java.util.Optional.empty();
+                case "getAllPlayers" -> {
+                    enumerations.incrementAndGet();
+                    yield List.of(joining, alex);
+                }
+                default -> null;
+            }
+        );
+        VelocityWireGuardBootstrap bootstrap = new VelocityWireGuardBootstrap(null, null, tempDir);
+        WireGuardBootstrapSupport support = new WireGuardBootstrapSupport(bootstrap);
+        try (WireGuardCommandHandler handler = new WireGuardCommandHandler(bootstrap, support.manager(), Runnable::run)) {
+            VelocityRttCommand command = new VelocityRttCommand(proxyServer, handler.rtt(), bootstrap.logger());
+
+            assertTrue(command.hasPermission(invocation(alex)));
+            command.execute(invocation(alex));
+            command.execute(invocation(joining));
+            command.execute(invocation(alex, "Joining"));
+            assertEquals(List.of(
+                "Your RTT: 58 ms",
+                "Your RTT: unavailable (try again soon)",
+                "No permission to check other players."
+            ), replies);
+            assertEquals(List.of(), command.suggest(invocation(alex, "")));
+            assertEquals(0, enumerations.get(), "collected the players for nothing");
+
+            Player denied = createPlayer("Denied", 1, Map.of("wireguard.rtt", Tristate.FALSE), replies);
+            assertFalse(command.hasPermission(invocation(denied)));
+
+            replies.clear();
+            Player helper = createPlayer("Helper", 7, Map.of("wireguard.rtt.others", Tristate.TRUE), replies);
+            command.execute(invocation(helper, "alex"));
+            command.execute(invocation(helper));
+            assertEquals(List.of("Alex's RTT: 58 ms", "Your RTT: 7 ms"), replies);
+            assertEquals(List.of("Alex"), command.suggest(invocation(helper, "a")));
+
+            for (String permission : List.of("wireguard.rtt.details", "wireguard.admin")) {
+                replies.clear();
+                command.execute(invocation(createPlayer("Op", 7, Map.of(permission, Tristate.TRUE), replies)));
+                assertEquals(List.of(
+                    "Your RTT: 7 ms", "  Path: client <-> proxy", "Tunnel RTT: unavailable", "  WireGuard is stopped"), replies);
+            }
+
+            replies.clear();
+            CommandSource console = createCommandSource(SourceKind.CONSOLE, false, replies, null);
+            assertTrue(command.hasPermission(invocation(console)));
+            command.execute(invocation(console, "Alex"));
+            assertEquals(List.of("Alex's RTT: 58 ms", "  Path: client <-> proxy"), replies);
         } finally {
             support.close();
         }
@@ -636,6 +734,7 @@ class VelocityWireGuardBootstrapTest {
 
         private void failIf(RegisterFailure point) {
             if (failure == point) {
+                failure = RegisterFailure.NONE; // Only the first command fails.
                 throw new IllegalStateException("registration failed");
             }
         }

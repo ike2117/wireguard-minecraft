@@ -1,5 +1,6 @@
 package com.github.ike2117.wireguard.bukkit;
 
+import com.github.ike2117.wireguard.command.SingleResponse;
 import com.github.ike2117.wireguard.command.WireGuardCommandHandler;
 import com.github.ike2117.wireguard.platform.PublicReflection;
 import com.github.ike2117.wireguard.platform.WireGuardBootstrapSupport;
@@ -9,7 +10,10 @@ import java.io.File;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.bukkit.Bukkit;
@@ -17,6 +21,8 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.command.ProxiedCommandSender;
+import org.bukkit.command.RemoteConsoleCommandSender;
 import org.bukkit.command.TabExecutor;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -40,12 +46,25 @@ public final class BukkitWireGuardBootstrap extends JavaPlugin implements WireGu
         this.support = new WireGuardBootstrapSupport(this);
         this.commandHandler = new WireGuardCommandHandler(this, this.support);
 
-        PluginCommand cmd = getCommand("wireguard");
-        if (cmd != null) {
-            cmd.setExecutor(this);
-            cmd.setTabCompleter(this);
-        }
+        setExecutor("wireguard", this);
+        BukkitRttCommand rtt = new BukkitRttCommand(
+            Bukkit::getPlayerExact,
+            Bukkit::getOnlinePlayers,
+            this.commandHandler.rtt(),
+            getName(),
+            this::respond
+        );
+        setExecutor("rtt", rtt);
+        getServer().getPluginManager().registerEvents(rtt, this);
         this.commandHandler.startAsync();
+    }
+
+    private void setExecutor(String name, TabExecutor executor) {
+        PluginCommand cmd = getCommand(name);
+        if (cmd != null) {
+            cmd.setExecutor(executor);
+            cmd.setTabCompleter(executor);
+        }
     }
 
     @Override
@@ -68,7 +87,7 @@ public final class BukkitWireGuardBootstrap extends JavaPlugin implements WireGu
             sender.sendMessage("WireGuard plugin is not initialized.");
             return true;
         }
-        this.commandHandler.execute(args, message -> deliverReplySafely(sender, message));
+        respond(sender, reply -> this.commandHandler.execute(args, reply));
         return true;
     }
 
@@ -78,6 +97,25 @@ public final class BukkitWireGuardBootstrap extends JavaPlugin implements WireGu
             return List.of();
         }
         return this.commandHandler.tabComplete(args);
+    }
+
+    /** Runs a command with the kind of replies that its sender can take. */
+    private void respond(CommandSender sender, Function<Consumer<String>, CompletableFuture<?>> command) {
+        respond(sender, this::deliverReplySafely, logger()::info, command);
+    }
+
+    static void respond(
+        CommandSender sender,
+        BiConsumer<CommandSender, String> deliver,
+        Consumer<String> log,
+        Function<Consumer<String>, CompletableFuture<?>> command
+    ) {
+        CommandSender caller = sender instanceof ProxiedCommandSender proxied ? proxied.getCaller() : sender;
+        if (caller instanceof RemoteConsoleCommandSender) {
+            SingleResponse.run(sender::sendMessage, log, command);
+        } else {
+            command.apply(message -> deliver.accept(sender, message));
+        }
     }
 
     private void deliverReplySafely(CommandSender sender, String message) {
@@ -131,7 +169,7 @@ public final class BukkitWireGuardBootstrap extends JavaPlugin implements WireGu
         }
     }
 
-    private static boolean isAuthorized(CommandSender sender) {
+    static boolean isAuthorized(CommandSender sender) {
         return sender instanceof ConsoleCommandSender
             || sender.isOp()
             || sender.hasPermission(ADMIN_PERMISSION);
