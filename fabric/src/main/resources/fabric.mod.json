@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "wireguard_minecraft",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "name": "WireGuard Minecraft",
   "description": "Cross-platform userspace WireGuard client for Minecraft servers.",
   "authors": [
