@@ -11,7 +11,7 @@ A cross-platform **userspace WireGuard (`wireproxy`) wrapper** for Minecraft ser
 Instead of reimplementing a TCP/IP stack and WireGuard protocol in Java, **WireGuard Minecraft** manages the Go [`wireproxy`](https://github.com/windtf/wireproxy) binary (`wireguard-go` + gVisor userspace netstack) as a supervised child process:
 
 - **Zero privileged operations:** Never invokes `wg-quick`, `ip`, `iptables`, or `/dev/net/tun`. Works inside Pterodactyl, Docker, Kubernetes, and shared Minecraft hosts.
-- **Single universal polyglot JAR:** `build/libs/wireguard-minecraft-0.3.0-universal.jar` targets **Java 17 bytecode** (`options.release = 17`, compatible with Java 17/21/25 and MC **1.17–1.21+**) with zero NMS and zero runtime library dependencies.
+- **Single universal polyglot JAR:** `build/libs/wireguard-minecraft-0.3.1-universal.jar` targets **Java 17 bytecode** (`options.release = 17`, compatible with Java 17/21/25 and MC **1.17–1.21+**) with zero NMS and zero runtime library dependencies.
 - **SHA-256 binary extraction & symlink hygiene:** Detects `linux-amd64`, `linux-arm64`, and `windows-amd64`, rejects symbolic links for `<configDir>/bin`, the extracted binary, and the `.sha256` sidecar, verifies SHA-256 against the embedded checksum before extraction and before every watchdog restart, and applies POSIX executable permissions.
 - **Immutable `0600` runtime config snapshot:** Every validated session generates a private (`0600` POSIX) `.wireproxy-runtime.conf` snapshot canonically from the validated fields (with any in-directory `WGConfig` inlined; source text is never copied) and re-verifies its SHA-256 before every watchdog launch, so runtime edits to `wireproxy.conf` cannot bypass validation.
 - **Daemon watchdog, hardened log redaction & confirmed teardown:** Pipes stdout and stderr asynchronously on daemon threads prefixed with `[WireProxy]`, redacts known configured keys, sensitive key assignments, and `go-ini`/`wireproxy` parse errors that echo config text on a best-effort basis, restarts unexpected exits with exponential backoff (`3s`, `6s`, `15s`, resetting after 60s of stable uptime), and confirms child exit after `destroy()` → 3s grace → `destroyForcibly()` (refusing to report `STOPPED` or spawn overlapping children if termination fails).
@@ -226,6 +226,13 @@ Any of the following environment variables override the corresponding values in 
 | `WG_BIND_ADDRESS` | First existing client tunnel `BindAddress` (or creates a validated loopback `[TCPClientTunnel]` when paired with `WG_TARGET`); must be numeric loopback (`127.0.0.0/8` or `[::1]`) |
 | `WG_TARGET` | First existing client tunnel `Target` (numeric `IP:port`) |
 | `WIREPROXY_BIN` | Optional path to a pre-installed executable `wireproxy` binary (must be a regular file, not a symbolic link, with the POSIX executable bit; see [trust boundary](#filesystem-trust-boundary)) |
+| `WG_DEBUG` | `true` or `1` shows the debug output of `wireproxy`, see [Logs and Troubleshooting](#logs-and-troubleshooting) |
+
+### Logs and Troubleshooting
+
+Lines from `wireproxy` start with `[WireProxy]`. Its errors and startup messages are always logged, but its `DEBUG:` lines are hidden, because there are several per minute. Whether the tunnel works is still visible: the log says once when a WireGuard handshake with a peer completes, and warns once when handshakes start to fail.
+
+To see everything while looking for a problem, set the environment variable `WG_DEBUG=true` and restart the server. This helps if the tunnel connects but no data arrives: packets from an address that `AllowedIPs` does not cover, for example, are only reported as `DEBUG:` lines (`disallowed source address`). Keys are redacted there as well.
 
 ## Admin & Console Commands
 
@@ -262,7 +269,7 @@ wireguard-minecraft/
 ```bash
 ./gradlew build
 ```
-Produces `build/libs/wireguard-minecraft-0.3.0-universal.jar` without a `wireproxy` binary, and needs neither Go nor Git (ideal for local dev & CI, or when using `WIREPROXY_BIN`).
+Produces `build/libs/wireguard-minecraft-0.3.1-universal.jar` without a `wireproxy` binary, and needs neither Go nor Git (ideal for local dev & CI, or when using `WIREPROXY_BIN`).
 
 ### Release Build with Bundled `wireproxy` Binaries
 ```bash
