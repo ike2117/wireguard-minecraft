@@ -99,12 +99,12 @@ InactivityTimeout = 60
 
 - `ListenPort` (`1–65535`) is the port on every address in `[Interface] Address`. It is open inside the tunnel only, not on the host. Two sections of the same type cannot share a port, but a TCP and a UDP section can.
 - `Target` must be numeric loopback (`127.0.0.0/8` or `[::1]`), and not the `BindAddress` of a client tunnel.
-- `InactivityTimeout` (UDP only, `1–86400` seconds, default `60`) ends the session of a remote address that has stopped sending. It cannot be turned off.
+- `InactivityTimeout` (UDP only, `1–86400` seconds, default `60`) ends the session of a remote address that has stopped sending. It cannot be turned off. Only datagrams from the remote side count, not replies, so that a local service cannot hold sessions open forever. A client that only receives for longer than this loses its session, and gets nothing more until it sends again. Such clients have to send something regularly.
 - `[Interface] Address` is required, and so is `AllowedIPs` in every `[Peer]`. It is the only filter for who can use the ports, so set it to the single address of the proxy, such as `10.10.0.1/32`. Prefixes shorter than `/8` (IPv4) or `/32` (IPv6) are rejected, and anything wider than one address is logged as a warning.
 - The log lists all open ports at every start. It warns if a TCP target is a common administration port, such as RCON (`25575`) or SSH.
 - `WG_BIND_ADDRESS` and `WG_TARGET` apply to outbound tunnels only. Inbound ports can only be opened in the config file.
 
-**Limits.** Each `[TCPServerTunnel]` can have 1024 connections, and each `[UDPServerTunnel]` can have 1024 sessions (one per remote IP and port). Every section has its own limit, so a new one takes nothing away from the others. At the limit, new connections and sessions are refused with a warning, and existing ones keep working. A session of a player who left still counts until `InactivityTimeout` is over. The limits are fixed in the bundled binary. Every UDP session needs a socket and up to 64 KiB of memory, which counts toward the limits of your container.
+**Limits.** Each `[TCPServerTunnel]` can have 1024 connections, and each `[UDPServerTunnel]` can have 1024 sessions (one per remote IP and port). Every section has its own limit, shared by all addresses in `[Interface] Address`, so a new one takes nothing away from the others. At the limit, new connections and sessions are refused with a warning, and existing ones keep working. A session of a player who left still counts until `InactivityTimeout` is over. The limits are fixed in the bundled binary. Every UDP session needs a socket and up to 64 KiB of memory, which counts toward the limits of your container.
 
 **Local services see `127.0.0.1`, not the tunnel address.** Wherever a service asks for the address of a trusted proxy, enter `127.0.0.1` instead of `10.10.0.1`. Without PROXY protocol, all players share this address, so never ban it or limit connections per IP.
 
@@ -148,7 +148,7 @@ ListenPort = 24454
 Target = 127.0.0.1:24454
 ```
 
-Leave out what you do not use. Keep `InactivityTimeout` above `udp_session_timeout_secs` of mc-proxy (30 by default), so that this side does not end a session first.
+Leave out what you do not use. Keep `InactivityTimeout` above `udp_session_timeout_secs` of mc-proxy (30 by default). This side can still end a session first: mc-proxy also counts replies from the backend as activity, while this side counts only what comes from the player (see [Inbound Ports](#inbound-ports)). A player who only receives must therefore send something at least once per `InactivityTimeout`.
 
 These settings differ from the mc-proxy guide, because connections arrive from `127.0.0.1`:
 

@@ -55,3 +55,6 @@ jobs:
 
       - name: Test the patched wireproxy, then build and verify the JAR with bundled binaries
         run: ./gradlew testWireProxy build -PbundleWireProxy=true --no-daemon
+
+      - name: Check that stale files in build/ are not bundled
+        run: wireproxy/check-incremental-build.sh --no-daemon

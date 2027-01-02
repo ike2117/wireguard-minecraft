@@ -113,10 +113,9 @@ val wireproxyGoEnv = mapOf(
 val prepareWireProxySource = tasks.register("prepareWireProxySource") {
     description = "Checks out the pinned wireproxy commit and applies wireproxy/server-tunnels.patch."
     val sourceDir = layout.buildDirectory.dir("wireproxy-source")
-    inputs.property("commit", wireproxyCommit)
-    inputs.file(wireproxyPatch).withPathSensitivity(PathSensitivity.NONE)
     outputs.dir(sourceDir)
-    outputs.cacheIf("contains a Git checkout") { false }
+    // Gradle does not notice files that were added to an output directory, and Go would compile them.
+    outputs.upToDateWhen { false }
 
     doLast {
         require(Regex("[0-9a-f]{40}").matches(wireproxyCommit)) { "wireproxyCommit must be a full commit hash" }
@@ -126,7 +125,7 @@ val prepareWireProxySource = tasks.register("prepareWireProxySource") {
             finishTool(startTool(dir, log, emptyMap(), "git", *args), log, "git ${args.first()}")
             return log.readText().trim()
         }
-        dir.deleteRecursively()
+        delete(dir) // Unlike deleteRecursively(), this does not follow symbolic links.
         dir.mkdirs()
         git("init", "--quiet")
         git("config", "core.autocrlf", "false")
@@ -145,13 +144,18 @@ val buildWireProxyBinaries = tasks.register("buildWireProxyBinaries") {
     group = "build"
     description = "Builds the patched wireproxy for all platforms and stages /bin/<os>-<arch>/ resources."
     inputs.files(prepareWireProxySource)
-    inputs.property("environment", wireproxyGoEnv)
     outputs.dir(wireproxyResourcesDir)
+    outputs.upToDateWhen { false } // As above. Go's own cache keeps this fast.
 
     doLast {
         val source = prepareWireProxySource.get().outputs.files.singleFile
         val outBase = wireproxyResourcesDir.get().asFile
-        outBase.deleteRecursively()
+        delete(outBase)
+        // Go checks downloads against go.sum, but not modules that it unpacked earlier.
+        for (command in listOf("download", "verify")) {
+            val log = temporaryDir.resolve("go-mod-$command.log")
+            finishTool(startTool(source, log, wireproxyGoEnv, "go", "mod", command), log, "go mod $command")
+        }
         val builds = wireproxyTargets.map { target ->
             val binary = outBase.resolve(target.resourcePath)
             binary.parentFile.mkdirs()
@@ -215,7 +219,9 @@ val universalJar = tasks.register<Jar>("universalJar") {
 
     if (bundleWireProxy) {
         dependsOn(buildWireProxyBinaries)
-        from(wireproxyResourcesDir)
+        from(wireproxyResourcesDir) {
+            include(wireproxyTargets.flatMap { listOf(it.resourcePath, "${it.resourcePath}.sha256") })
+        }
     }
 
     manifest {
@@ -268,6 +274,9 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
                 val entry = entries.nextElement()
                 val name = entry.name
                 found.add(name)
+                if (name.startsWith("bin/") && !entry.isDirectory && name !in requiredEntries) {
+                    throw GradleException("Unexpected file next to the bundled binaries in universal JAR: $name")
+                }
 
                 if (name.startsWith("net/minecraftforge/")
                     || name.startsWith("net/neoforged/")

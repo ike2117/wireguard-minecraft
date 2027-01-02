@@ -356,10 +356,10 @@ index 0000000000000000000000000000000000000000..5303dd6d761b9e16fa5e7c1a26452761
 +}
 diff --git a/udp_server_tunnel.go b/udp_server_tunnel.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af232df4b9
+index 0000000000000000000000000000000000000000..5df5513746479ffeedc496b2a602994c5142e0eb
 --- /dev/null
 +++ b/udp_server_tunnel.go
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,218 @@
 +package wireproxy
 +
 +import (
@@ -376,7 +376,7 @@ index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af
 +	udpServerDefaultTimeout = 60    // seconds
 +	udpServerMaxTimeout     = 86400 // seconds
 +	// Each session holds a socket, a goroutine and a 64 KiB buffer.
-+	// The limit is per listener, so tunnels cannot use up each other's sessions.
++	// The limit is per tunnel, so tunnels cannot use up each other's sessions.
 +	udpServerMaxSessions  = 1024
 +	udpServerErrorPause   = 50 * time.Millisecond
 +	udpServerWriteTimeout = 500 * time.Millisecond
@@ -391,7 +391,20 @@ index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af
 +		log.Fatalf("UDPServerTunnel: could not resolve target %s: %v", conf.Target, err)
 +	}
 +
-+	started := 0
++	relays := conf.listen(vt, target, udpServerMaxSessions)
++	if len(relays) == 0 {
++		log.Fatal("UDPServerTunnel: could not listen on any WireGuard interface address")
++	}
++	for _, relay := range relays {
++		go relay.serve()
++	}
++}
++
++// listen opens ListenPort on every interface address. The relays share one budget of maxSessions.
++func (conf *UDPServerTunnelConfig) listen(vt *VirtualTun, target *net.UDPAddr, maxSessions int) []*udpServerRelay {
++	timeout := time.Duration(conf.InactivityTimeout) * time.Second
++	slots := make(chan struct{}, maxSessions)
++	var relays []*udpServerRelay
 +	for _, addr := range vt.Conf.Endpoint {
 +		listener, err := vt.Tnet.ListenUDP(&net.UDPAddr{IP: addr.AsSlice(), Port: conf.ListenPort})
 +		if err != nil {
@@ -399,15 +412,10 @@ index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af
 +			continue
 +		}
 +
-+		started++
 +		log.Printf("UDPServerTunnel listening on %s, forwarding to %s", listener.LocalAddr(), conf.Target)
-+		timeout := time.Duration(conf.InactivityTimeout) * time.Second
-+		go newUDPServerRelay(listener, target, timeout, udpServerMaxSessions).serve()
++		relays = append(relays, newUDPServerRelay(listener, target, timeout, slots))
 +	}
-+
-+	if started == 0 {
-+		log.Fatal("UDPServerTunnel: could not listen on any WireGuard interface address")
-+	}
++	return relays
 +}
 +
 +// udpServerRelay relays datagrams between WireGuard peers and a local target.
@@ -415,25 +423,25 @@ index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af
 +// matched back to it. Sessions end once the remote side has been silent for
 +// timeout; replies from the target alone do not keep them open.
 +type udpServerRelay struct {
-+	listener    net.PacketConn
-+	target      *net.UDPAddr
-+	timeout     time.Duration
-+	maxSessions int
-+	log         *throttledLog
++	listener net.PacketConn
++	target   *net.UDPAddr
++	timeout  time.Duration
++	slots    chan struct{} // holds one element per session of the whole tunnel
++	log      *throttledLog
 +
 +	writeMu  sync.Mutex // held while replying, since the write deadline belongs to the whole listener
 +	mu       sync.Mutex // guards sessions
 +	sessions map[string]*udpSession
 +}
 +
-+func newUDPServerRelay(listener net.PacketConn, target *net.UDPAddr, timeout time.Duration, maxSessions int) *udpServerRelay {
++func newUDPServerRelay(listener net.PacketConn, target *net.UDPAddr, timeout time.Duration, slots chan struct{}) *udpServerRelay {
 +	return &udpServerRelay{
-+		listener:    listener,
-+		target:      target,
-+		timeout:     timeout,
-+		maxSessions: maxSessions,
-+		log:         newThrottledLog("UDPServerTunnel to " + target.String()),
-+		sessions:    make(map[string]*udpSession),
++		listener: listener,
++		target:   target,
++		timeout:  timeout,
++		slots:    slots,
++		log:      newThrottledLog("UDPServerTunnel to " + target.String()),
++		sessions: make(map[string]*udpSession),
 +	}
 +}
 +
@@ -479,7 +487,9 @@ index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af
 +		sess.touch()
 +		return sess
 +	}
-+	if len(r.sessions) >= r.maxSessions {
++	select {
++	case r.slots <- struct{}{}:
++	default:
 +		// Existing sessions win, so a flood of new sources cannot disconnect anyone.
 +		r.log.error("dropping new sources", errors.New("session limit reached"))
 +		return nil
@@ -487,6 +497,7 @@ index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af
 +
 +	conn, err := net.DialUDP("udp", nil, r.target)
 +	if err != nil {
++		<-r.slots
 +		r.log.error("could not dial target", err)
 +		return nil
 +	}
@@ -544,8 +555,7 @@ index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af
 +	defer r.mu.Unlock()
 +
 +	if sess.inactive(time.Now()) {
-+		sess.close()
-+		delete(r.sessions, key)
++		r.removeLocked(key, sess)
 +		return true
 +	}
 +	sess.activityMu.Lock()
@@ -558,16 +568,22 @@ index 0000000000000000000000000000000000000000..611522564ade86977b25aa44acdd10af
 +	r.mu.Lock()
 +	defer r.mu.Unlock()
 +	for key, sess := range r.sessions {
-+		sess.close()
-+		delete(r.sessions, key)
++		r.removeLocked(key, sess)
 +	}
++}
++
++// removeLocked ends a session that is in r.sessions. The caller must hold r.mu.
++func (r *udpServerRelay) removeLocked(key string, sess *udpSession) {
++	sess.close()
++	delete(r.sessions, key)
++	<-r.slots
 +}
 diff --git a/udp_server_tunnel_test.go b/udp_server_tunnel_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..41d0c1b474a93f05d0cec3cc957e1356fa004d8d
+index 0000000000000000000000000000000000000000..78b0268b28d6085426d84eaf8db9e86b5d07249b
 --- /dev/null
 +++ b/udp_server_tunnel_test.go
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,298 @@
 +package wireproxy
 +
 +import (
@@ -606,7 +622,7 @@ index 0000000000000000000000000000000000000000..41d0c1b474a93f05d0cec3cc957e1356
 +func startRelay(t *testing.T, target net.Addr, timeout time.Duration, maxSessions int) (*udpServerRelay, *net.UDPAddr) {
 +	t.Helper()
 +	listener := listenLoopbackUDP(t, 0)
-+	relay := newUDPServerRelay(listener, target.(*net.UDPAddr), timeout, maxSessions)
++	relay := newUDPServerRelay(listener, target.(*net.UDPAddr), timeout, make(chan struct{}, maxSessions))
 +	go relay.serve()
 +	return relay, listener.LocalAddr().(*net.UDPAddr)
 +}
@@ -766,7 +782,7 @@ index 0000000000000000000000000000000000000000..41d0c1b474a93f05d0cec3cc957e1356
 +	}
 +	done := make(chan struct{})
 +	go func() {
-+		newUDPServerRelay(listener, target.LocalAddr().(*net.UDPAddr), time.Minute, 10).serve()
++		newUDPServerRelay(listener, target.LocalAddr().(*net.UDPAddr), time.Minute, make(chan struct{}, 10)).serve()
 +		close(done)
 +	}()
 +
@@ -784,6 +800,50 @@ index 0000000000000000000000000000000000000000..41d0c1b474a93f05d0cec3cc957e1356
 +	case <-done:
 +	case <-time.After(2 * time.Second):
 +		t.Fatal("serve did not return after the listener was closed")
++	}
++}
++
++func TestUDPServerTunnelSharesItsLimitAcrossAddresses(t *testing.T) {
++	target := listenLoopbackUDP(t, 0)
++	startEcho(target)
++	addrs := []netip.Addr{netip.MustParseAddr("10.99.0.2"), netip.MustParseAddr("fd99::2")}
++	_, tnet, err := netstack.CreateNetTUN(addrs, nil, 1420)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conf := &UDPServerTunnelConfig{ListenPort: 19132, InactivityTimeout: 1}
++	vt := &VirtualTun{Tnet: tnet, Conf: &DeviceConfig{Endpoint: addrs}}
++	relays := conf.listen(vt, target.LocalAddr().(*net.UDPAddr), 2)
++	if len(relays) != 2 {
++		t.Fatalf("%d relays, want 2", len(relays))
++	}
++	for _, relay := range relays {
++		go relay.serve()
++		t.Cleanup(func() { _ = relay.listener.Close() })
++	}
++	served := func(addr netip.Addr, wait time.Duration) bool {
++		client, err := tnet.DialUDP(nil, &net.UDPAddr{IP: addr.AsSlice(), Port: 19132})
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = client.Close() })
++		return ask(t, client, "x", wait) != ""
++	}
++
++	if !served(addrs[0], 2*time.Second) || !served(addrs[1], 2*time.Second) {
++		t.Fatal("no reply below the limit")
++	}
++	if served(addrs[0], 100*time.Millisecond) || served(addrs[1], 100*time.Millisecond) {
++		t.Fatal("reply above the shared limit")
++	}
++	// Both slots return to the shared budget, and one address may then use them all.
++	waitForSessions(t, relays[0], 0, 3*time.Second)
++	waitForSessions(t, relays[1], 0, 3*time.Second)
++	if !served(addrs[1], 2*time.Second) || !served(addrs[1], 2*time.Second) {
++		t.Fatal("slots were not released")
++	}
++	if served(addrs[0], 100*time.Millisecond) {
++		t.Fatal("reply above the shared limit")
 +	}
 +}
 +

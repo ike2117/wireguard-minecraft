@@ -10,9 +10,9 @@ Taken: the `[UDPServerTunnel]` section and its model of one local socket per rem
 
 Changed for `[UDPServerTunnel]`:
 
-- At most 1024 sessions per section and interface address. At the limit, new sources are dropped and existing sessions keep working.
+- At most 1024 sessions per section, shared by all interface addresses. At the limit, new sources are dropped and existing sessions keep working.
 - `InactivityTimeout` is 60 by default and has to be between 1 and 86400. In the pull request, the default is to never expire.
-- Only datagrams from the remote side keep a session open, so a target that keeps sending cannot hold it forever. Replies have a write deadline for the same reason.
+- Only datagrams from the remote side keep a session open, so a target that keeps sending cannot hold it forever. The downside is that a remote client which only receives loses its session after `InactivityTimeout`, unless it sends something in between. mc-proxy differs here: it also counts replies. Replies have a write deadline for the same reason.
 - If the target is not running, the session stays and the datagrams are dropped. The pull request opened a new socket and logged an error for each one.
 - Fixed: a datagram could be lost if its session expired at the same moment, and reading from a closed listener was retried in a busy loop.
 - `ListenPort = 0` is rejected, and errors that remote traffic can trigger are logged at most once in 10 seconds.
@@ -31,7 +31,7 @@ The pinned commit also has upstream fixes that v1.1.3 lacks: connections are clo
 ./gradlew build -PbundleWireProxy=true
 ```
 
-`build/wireproxy-source` then holds the patched source.
+`build/wireproxy-source` then holds the patched source. Every build creates it anew, so do not edit it there. `wireproxy/check-incremental-build.sh` checks that files left in `build/` are not bundled.
 
 ## Update
 
