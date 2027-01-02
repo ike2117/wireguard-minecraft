@@ -51,10 +51,10 @@ final class DeviceKeyStore {
         // In this order: another process that creates both at the same time writes the private key first.
         String recorded = readIfPresent(publicFile);
         String stored = readIfPresent(keyFile);
-        if (isForeign(recorded)) {
+        if (recorded != null && !ClientConfig.isKey(recorded)) {
             // The stored key may be older than the last used one, which would then be replaced silently.
             throw new ConfigIssueException(
-                PUBLIC_KEY_FILE_NAME + " contains something other than a public key, so it is unknown which key this "
+                PUBLIC_KEY_FILE_NAME + " does not contain a valid public key, so it is unknown which key this "
                     + "server used last. Move that file away to use the key in " + PRIVATE_KEY_FILE_NAME
                     + " (or a new one if there is none), and make sure that the remote proxy has the public key shown "
                     + "then. Or set [Interface] PrivateKey to the key to use"
@@ -88,14 +88,14 @@ final class DeviceKeyStore {
         }
         restrictPermissions(keyFile);
         String publicKey = derive(stored);
-        if (ClientConfig.isKey(recorded) && !recorded.equals(publicKey)) {
+        if (recorded != null && !recorded.equals(publicKey)) {
             throw new ConfigIssueException(
                 PRIVATE_KEY_FILE_NAME + " does not belong to the last used public key in " + PUBLIC_KEY_FILE_NAME
                     + ". Restore the earlier private key, or delete " + PUBLIC_KEY_FILE_NAME
                     + " if the change is intended, and give the new public key to the remote proxy"
             );
         }
-        if (!publicKey.equals(recorded)) {
+        if (recorded == null) {
             PrivateFiles.write(publicFile, publicKey + "\n");
         }
         return new DeviceKey(stored, publicKey, created);
@@ -120,17 +120,13 @@ final class DeviceKeyStore {
         if (publicKey == null || publicKey.equals(recorded)) {
             return;
         }
-        if (isForeign(recorded)) {
+        // An empty file has no content to lose.
+        if (recorded != null && !recorded.isEmpty() && !ClientConfig.isKey(recorded)) {
             warnings.add(PUBLIC_KEY_FILE_NAME + " contains something other than a public key and was left alone. Move "
                 + "it away, so that the mod can keep the public key of this server there");
             return;
         }
         PrivateFiles.write(publicFile, publicKey + "\n");
-    }
-
-    /** Whether the public key file has content that this class did not write. */
-    private static boolean isForeign(String recorded) {
-        return recorded != null && !recorded.isEmpty() && !ClientConfig.isKey(recorded);
     }
 
     /** Equivalent to {@code wg genkey}. */

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.github.ike2117.wireguard.binary.HostPlatform;
@@ -15,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -211,16 +213,10 @@ class DeviceKeyTest {
 
         Files.writeString(keyFile, key);
         assertEquals(publicKey, prepare(NO_KEY).publicKey());
-        // The public key can be derived again, so losing only that is harmless.
-        for (String damaged : new String[] { null, "" }) {
-            if (damaged == null) {
-                Files.delete(publicFile);
-            } else {
-                Files.writeString(publicFile, damaged);
-            }
-            assertEquals(publicKey, prepare(NO_KEY).publicKey());
-            assertEquals(publicKey, Files.readString(publicFile).strip());
-        }
+        // Deleting only the record is deliberate: the public key is derived again.
+        Files.delete(publicFile);
+        assertEquals(publicKey, prepare(NO_KEY).publicKey());
+        assertEquals(publicKey, Files.readString(publicFile).strip());
     }
 
     @Test
@@ -261,7 +257,7 @@ class DeviceKeyTest {
             assertTrue(result.warnings().stream().anyMatch(w -> w.contains("was left alone")), result.warnings().toString());
             assertEquals(device, Files.readString(publicFile));
         }
-        assertHalted(prepare(NO_KEY), "something other than a public key");
+        assertHalted(prepare(NO_KEY), "does not contain a valid public key");
         assertEquals(device, Files.readString(publicFile));
         assertFalse(Files.exists(keyFile));
     }
@@ -269,13 +265,17 @@ class DeviceKeyTest {
     @Test
     void unreadableRecordDoesNotBringBackAnOlderStoredKey() throws Exception {
         String generated = prepare(NO_KEY).publicKey();
-        Files.writeString(publicFile, "my notes");
-        assertEquals(BOB_PUBLIC, prepare(withKey(BOB_PRIVATE)).publicKey());
+        for (String invalid : new String[] { "my notes", "", " \n" }) {
+            // The record may be damaged before or after another key was in use.
+            Files.writeString(publicFile, invalid);
+            assertEquals(BOB_PUBLIC, prepare(withKey(BOB_PRIVATE)).publicKey());
+            Files.writeString(publicFile, invalid);
 
-        ResolutionResult result = prepare(NO_KEY);
-        assertHalted(result, "something other than a public key");
-        assertTrue(result.unconfiguredReason().contains("Move that file away"));
-        assertEquals("my notes", Files.readString(publicFile));
+            ResolutionResult result = prepare(NO_KEY);
+            assertHalted(result, "does not contain a valid public key");
+            assertTrue(result.unconfiguredReason().contains("Move that file away"));
+            assertEquals(invalid, Files.readString(publicFile));
+        }
         // The documented way out.
         Files.delete(publicFile);
         assertEquals(generated, prepare(NO_KEY).publicKey());
@@ -362,6 +362,35 @@ class DeviceKeyTest {
         Files.createDirectory(keyFile);
         assertThrows(IOException.class, () -> prepare(NO_KEY));
         assertFalse(Files.exists(publicFile));
+    }
+
+    /** Opening a named pipe for reading blocks until something writes to it. */
+    @Test
+    void refusesNamedPipesWithoutBlocking() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires mkfifo");
+        Path runtime = tempDir.resolve(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME);
+        for (String config : new String[] { NO_KEY, withKey(ALICE_PRIVATE) }) {
+            for (Path pipe : new Path[] { conf, publicFile, keyFile }) {
+                if (pipe.equals(keyFile) && !config.equals(NO_KEY)) {
+                    continue; // not read if there is a key in the config
+                }
+                Files.deleteIfExists(conf);
+                if (!pipe.equals(conf)) {
+                    Files.writeString(conf, config);
+                }
+                Files.writeString(runtime, "x");
+                assertEquals(0, new ProcessBuilder("mkfifo", pipe.toString()).start().waitFor());
+                assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                    IOException e = assertThrows(
+                        IOException.class, () -> new WireProxyConfigManager(Map.of()).prepareConfig(tempDir));
+                    assertTrue(e.getMessage().contains("must be a regular file"), e.getMessage());
+                    WireProxyConfigManager.cleanupRuntimeConfig(tempDir); // as after every failed start
+                });
+                // Whether the config refers to the snapshot is unknown if it cannot be read.
+                assertEquals(pipe.equals(conf), Files.exists(runtime));
+                Files.delete(pipe);
+            }
+        }
     }
 
     @Test
