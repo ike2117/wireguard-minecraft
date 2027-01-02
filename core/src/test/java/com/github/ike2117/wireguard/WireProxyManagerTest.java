@@ -591,6 +591,48 @@ class WireProxyManagerTest {
         }
     }
 
+    @Test
+    void verifiesSnapshotAndBinaryAgainAfterTheUdpCheck() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        String udpConf = VALID_CONF + "[UDPServerTunnel]\nListenPort = 24454\nTarget = 127.0.0.1:24454\n";
+        Path snapshot = tempDir.resolve(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME);
+        Path launched = tempDir.resolve("launched");
+        String script = """
+            #!/bin/sh
+            if [ "$1" = "-n" ]; then
+              grep -q 'ListenPort = invalid' "$3" && exit 1
+              %s
+              exit 0
+            fi
+            echo original > '%s'
+            exec sleep 30
+            """;
+
+        String changeSnapshot = "echo '# changed' >> '" + snapshot + "'";
+        RecordingLogger logger = new RecordingLogger();
+        try (WireProxyManager manager =
+            scriptManager(script.formatted(changeSnapshot, launched), logger, Map.of(), Duration.ofSeconds(1))) {
+            Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), udpConf);
+            manager.start();
+            waitUntil(() -> manager.state() != WireProxyState.STARTING, 5000);
+            assertEquals(WireProxyState.FAILED, manager.state());
+            assertTrue(manager.status().detailMessage().contains("modified unexpectedly"));
+            assertFalse(Files.exists(launched));
+        }
+
+        // A bundled binary that was replaced during the check is restored before the launch.
+        String replaceBinary = "printf '#!/bin/sh\\necho replaced > \"" + launched + "\"\\nexec sleep 30\\n' > \"$0.new\""
+            + " && chmod 700 \"$0.new\" && mv \"$0.new\" \"$0\"";
+        try (WireProxyManager manager =
+            scriptManager(script.formatted(replaceBinary, launched), logger, Map.of(), Duration.ofSeconds(1))) {
+            Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), udpConf);
+            manager.start();
+            waitUntil(() -> Files.exists(launched) && launched.toFile().length() > 0, 5000);
+            assertEquals("original", Files.readString(launched).strip());
+            assertEquals(WireProxyState.RUNNING, manager.state());
+        }
+    }
+
     private static void waitUntil(BooleanSupplier condition, long timeoutMillis) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         while (System.nanoTime() < deadline) {

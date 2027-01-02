@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -156,7 +157,7 @@ public final class WireProxyConfigManager {
             List<Section> sections = assembleSections(configDir, content, overrides);
             generate = !overrides.containsKey(ENV_PRIVATE_KEY) && needsGeneratedKey(sections);
             try {
-                key = resolveKey(configDir, sections, generate, warnings);
+                key = resolveKey(configDir, sections, generate);
             } finally {
                 updatePublicKeyComment(configFile, content, key, generate, warnings);
             }
@@ -232,7 +233,7 @@ public final class WireProxyConfigManager {
      * Puts the stored or newly generated key into a configuration that has none. Returns {@code null} if there is
      * no {@code [Interface]}, which validation reports afterwards.
      */
-    private DeviceKey resolveKey(Path configDir, List<Section> sections, boolean generate, List<String> warnings)
+    private DeviceKey resolveKey(Path configDir, List<Section> sections, boolean generate)
         throws IOException, ConfigIssueException {
         List<Section> interfaces = interfaces(sections);
         if (interfaces.isEmpty()) {
@@ -245,7 +246,7 @@ public final class WireProxyConfigManager {
         if (!generate) {
             return DeviceKeyStore.configured(ClientConfig.privateKey(values, env));
         }
-        DeviceKey key = DeviceKeyStore.loadOrCreate(configDir, warnings);
+        DeviceKey key = DeviceKeyStore.loadOrCreate(configDir);
         values.put("privatekey", key.privateKey());
         return key;
     }
@@ -430,6 +431,7 @@ public final class WireProxyConfigManager {
         }
     }
 
+    /** Deletes the snapshot, unless {@code wireproxy.conf} refers to it: then it may hold data of the operator. */
     public static void cleanupRuntimeConfig(Path configDir) {
         if (configDir == null) {
             return;
@@ -439,6 +441,13 @@ public final class WireProxyConfigManager {
             return;
         }
         try {
+            // A plain text search also covers files with errors, whose WGConfig cannot be determined.
+            Path configFile = configDir.resolve(CONFIG_FILE_NAME);
+            if (Files.exists(configFile, LinkOption.NOFOLLOW_LINKS)
+                && new String(PrivateFiles.read(configFile), StandardCharsets.UTF_8)
+                    .toLowerCase(Locale.ROOT).contains(RUNTIME_CONFIG_FILE_NAME)) {
+                return;
+            }
             Files.deleteIfExists(runtime);
         } catch (IOException ignored) {
             // Best-effort cleanup

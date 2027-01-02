@@ -485,9 +485,7 @@ public final class WireProxyManager implements AutoCloseable {
             Path verifiedBinary;
             try {
                 // Re-verify both binary and private config snapshot before every launch/restart.
-                verifySnapshotIntegrity(run);
                 verifiedBinary = resolveAndVerifyBinary(configDir, false);
-                activeBinaryPath = verifiedBinary;
                 if (run.usesUdpServerTunnel && !UdpServerTunnelProbe.isSupported(verifiedBinary, configDir)) {
                     throw new IOException(
                         "this wireproxy does not support [UDPServerTunnel] and would silently ignore it: " + verifiedBinary
@@ -495,6 +493,12 @@ public final class WireProxyManager implements AutoCloseable {
                             + "), or remove the [UDPServerTunnel] sections"
                     );
                 }
+                if (run.usesUdpServerTunnel) {
+                    // The check above can take seconds, in which the binary may have changed.
+                    verifiedBinary = resolveAndVerifyBinary(configDir, false);
+                }
+                activeBinaryPath = verifiedBinary;
+                verifySnapshotIntegrity(run); // last, so that nothing slow comes between this and the launch
             } catch (InterruptedException e) {
                 return; // stop() was called while the binary was checked.
             } catch (IOException | RuntimeException e) {

@@ -261,8 +261,42 @@ class DeviceKeyTest {
             assertTrue(result.warnings().stream().anyMatch(w -> w.contains("was left alone")), result.warnings().toString());
             assertEquals(device, Files.readString(publicFile));
         }
-        assertHalted(prepare(NO_KEY), "the private key of this server is gone");
+        assertHalted(prepare(NO_KEY), "something other than a public key");
         assertEquals(device, Files.readString(publicFile));
+        assertFalse(Files.exists(keyFile));
+    }
+
+    @Test
+    void unreadableRecordDoesNotBringBackAnOlderStoredKey() throws Exception {
+        String generated = prepare(NO_KEY).publicKey();
+        Files.writeString(publicFile, "my notes");
+        assertEquals(BOB_PUBLIC, prepare(withKey(BOB_PRIVATE)).publicKey());
+
+        ResolutionResult result = prepare(NO_KEY);
+        assertHalted(result, "something other than a public key");
+        assertTrue(result.unconfiguredReason().contains("Move that file away"));
+        assertEquals("my notes", Files.readString(publicFile));
+        // The documented way out.
+        Files.delete(publicFile);
+        assertEquals(generated, prepare(NO_KEY).publicKey());
+    }
+
+    @Test
+    void keepsAReferencedFileAtTheSnapshotPath() throws Exception {
+        Path runtime = tempDir.resolve(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME);
+        String device = withKey(ALICE_PRIVATE);
+        String reference = "WGConfig = ./" + WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME + "\n";
+        Files.writeString(runtime, device);
+        for (String conf : new String[] { reference, reference + "[Interface\n" }) {
+            assertFalse(prepare(conf).configured());
+            assertEquals(device, Files.readString(runtime));
+        }
+        assertThrows(IOException.class, () -> prepare(reference, Map.of("WG_MTU", "1\n2")));
+        WireProxyConfigManager.cleanupRuntimeConfig(tempDir); // as after a failed start, or when stopping
+        assertEquals(device, Files.readString(runtime));
+
+        assertFalse(prepare("[Interface\n").configured());
+        assertFalse(Files.exists(runtime), "an unreferenced snapshot is still removed");
     }
 
     @Test
