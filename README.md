@@ -226,6 +226,13 @@ Any of the following environment variables override the corresponding values in 
 | `WG_BIND_ADDRESS` | First existing client tunnel `BindAddress` (or creates a validated loopback `[TCPClientTunnel]` when paired with `WG_TARGET`); must be numeric loopback (`127.0.0.0/8` or `[::1]`) |
 | `WG_TARGET` | First existing client tunnel `Target` (numeric `IP:port`) |
 | `WIREPROXY_BIN` | Optional path to a pre-installed executable `wireproxy` binary (must be a regular file, not a symbolic link, with the POSIX executable bit; see [trust boundary](#filesystem-trust-boundary)) |
+| `WG_DEBUG` | `true` or `1` shows the debug output of `wireproxy`, see [Logs and Troubleshooting](#logs-and-troubleshooting) |
+
+### Logs and Troubleshooting
+
+Lines from `wireproxy` start with `[WireProxy]`. Its errors and startup messages are always logged, but its `DEBUG:` lines are hidden, because there are several per minute. Whether the tunnel works is still visible: the log says once when a WireGuard handshake with a peer completes, and warns once when handshakes start to fail.
+
+To see everything while looking for a problem, set the environment variable `WG_DEBUG=true` and restart the server. This helps if the tunnel connects but no data arrives: packets from an address that `AllowedIPs` does not cover, for example, are only reported as `DEBUG:` lines (`disallowed source address`). Keys are redacted there as well.
 
 ## Admin & Console Commands
 

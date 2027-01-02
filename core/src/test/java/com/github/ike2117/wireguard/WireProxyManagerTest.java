@@ -353,11 +353,14 @@ class WireProxyManagerTest {
             echo "echoed priv=%s psk=%s pub=%s" >&2
             echo "PrivateKey = arbitrary-leaked-token" >&2
             echo "PresharedKey: another-leaked-token" >&2
+            echo "DEBUG: echoed priv=%s" >&2
             echo "DEBUG: handshake" >&2
             exec sleep 30
-            """.formatted(PRIV_KEY, PRIV_KEY, PSK_KEY, PEER_PUB);
+            """.formatted(PRIV_KEY, PRIV_KEY, PSK_KEY, PEER_PUB, PRIV_KEY);
 
-        try (WireProxyManager manager = scriptManager(script, logger, Map.of(), Duration.ofSeconds(2))) {
+        // With debug output, so that its redaction is covered as well.
+        Map<String, String> env = Map.of(WireProxyManager.ENV_DEBUG, "true");
+        try (WireProxyManager manager = scriptManager(script, logger, env, Duration.ofSeconds(2))) {
             manager.start();
             waitUntil(() -> logger.infos.contains("[WireProxy] DEBUG: handshake"), 3000);
             String allLogs = logger.warns.toString() + logger.infos;
@@ -368,6 +371,46 @@ class WireProxyManagerTest {
             assertFalse(allLogs.contains("arbitrary-leaked-token"), allLogs);
             assertFalse(allLogs.contains("another-leaked-token"), allLogs);
             assertTrue(logger.warns.contains("[WireProxy] 2026/01/01 00:00:00 invalid base64 string: [REDACTED]"));
+        }
+    }
+
+    @Test
+    void hidesDebugLinesButReportsErrorsAndHandshakeChanges() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        String peer = "DEBUG: 2026/01/01 00:00:00 peer(AbCd\u2026WxYz) - ";
+        String failed = peer + "Handshake did not complete after 5 seconds, retrying (try 2)";
+        String completed = peer + "Received handshake response";
+        List<String> lines = List.of(
+            "DEBUG: 2026/01/01 00:00:00 UAPI: Updating private key",
+            peer + "Sending keepalive packet",
+            failed,
+            failed,
+            peer + "Handshake did not complete after 20 attempts, giving up",
+            completed,
+            completed,
+            failed,
+            completed,
+            "ERROR: 2026/01/01 00:00:00 peer(AbCd\u2026WxYz) - Failed to send handshake initiation: no route",
+            "ERROR: 2026/01/01 00:00:00 UDPServerTunnel to 127.0.0.1:1: dropping new sources: session limit reached",
+            "2026/01/01 00:00:00 end"
+        );
+        Files.write(tempDir.resolve("lines"), lines, StandardCharsets.UTF_8);
+        String script = "#!/bin/sh\ncat '" + tempDir.resolve("lines") + "' >&2\nexec sleep 30\n";
+
+        for (String debug : new String[] { "", "false", "true", " TRUE ", "1" }) {
+            boolean shown = !debug.isEmpty() && !debug.equals("false");
+            RecordingLogger logger = new RecordingLogger();
+            try (WireProxyManager manager =
+                scriptManager(script, logger, Map.of(WireProxyManager.ENV_DEBUG, debug), Duration.ofSeconds(1))) {
+                manager.start();
+                waitUntil(() -> logger.warns.contains("[WireProxy] 2026/01/01 00:00:00 end"), 3000);
+            }
+            assertEquals(shown ? 9 : 0, logger.infos.stream().filter(line -> line.contains("DEBUG")).count());
+            assertEquals(0, logger.warns.stream().filter(line -> line.contains("DEBUG")).count());
+            assertEquals(2, logger.warns.stream().filter(line -> line.startsWith("[WireProxy] ERROR: ")).count());
+            // Only changes count: failing, connected, failing, connected.
+            assertEquals(2, logger.warns.stream().filter(line -> line.contains("handshake did not complete")).count());
+            assertEquals(2, logger.infos.stream().filter(line -> line.contains("the tunnel is connected")).count());
         }
     }
 

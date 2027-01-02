@@ -36,6 +36,8 @@ import java.util.regex.Pattern;
  */
 public final class WireProxyManager implements AutoCloseable {
     public static final String ENV_WIREPROXY_BIN = "WIREPROXY_BIN";
+    /** {@code true} or {@code 1} shows the debug output of wireproxy. */
+    public static final String ENV_DEBUG = "WG_DEBUG";
     public static final String LOG_PREFIX = "[WireProxy] ";
 
     public static final List<Duration> DEFAULT_BACKOFF_SCHEDULE = List.of(
@@ -549,7 +551,8 @@ public final class WireProxyManager implements AutoCloseable {
                     proc.getInputStream(), "wireproxy-stdout-", run.redactSecrets, platform.logger()::info
                 );
                 Thread stderrPipe = startLogPipe(
-                    proc.getErrorStream(), "wireproxy-stderr-", run.redactSecrets, this::logStderr
+                    proc.getErrorStream(), "wireproxy-stderr-", run.redactSecrets,
+                    new WireProxyLog(platform.logger(), isDebug())::stderr
                 );
                 try {
                     exitCode = proc.waitFor();
@@ -606,13 +609,9 @@ public final class WireProxyManager implements AutoCloseable {
         }
     }
 
-    /** wireproxy writes everything, including verbose handshake tracing, to stderr. */
-    private void logStderr(String line) {
-        if (line.startsWith(LOG_PREFIX + "DEBUG: ")) {
-            platform.logger().info(line);
-        } else {
-            platform.logger().warn(line);
-        }
+    private boolean isDebug() {
+        String value = env.getOrDefault(ENV_DEBUG, "").trim();
+        return value.equalsIgnoreCase("true") || value.equals("1");
     }
 
     /**
