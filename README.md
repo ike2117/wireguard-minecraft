@@ -66,10 +66,10 @@ The private key is stored in `wireguard.key` next to `wireproxy.conf`, readable 
 
 ### Sections
 
-Allowed sections: `[Interface]`, `[Peer]`, `[TCPClientTunnel]`, `[UDPProxyTunnel]`, `[TCPServerTunnel]`, and `[UDPServerTunnel]`. All but `[Interface]` may be repeated.
+Allowed sections: `[Interface]`, `[Peer]`, `[TCPClientTunnel]`, `[UDPProxyTunnel]`, `[TCPServerTunnel]`, and `[UDPServerTunnel]`. All but `[Interface]` may be repeated. For the four tunnel sections, see [Tunnel Types](#tunnel-types).
 - `[Interface]` accepts `PrivateKey`, `Address`, `DNS`, and `MTU` (`576–65535`). `ListenPort` (WireGuard always uses an ephemeral UDP port) and shell hooks (`PreUp`, `PostUp`, `PreDown`, `PostDown`) are rejected.
 - `[Peer]` accepts `PublicKey`, `PresharedKey`, `Endpoint` (required; `hostname:port`, `IPv4:port`, or `[IPv6]:port`), `AllowedIPs`, and `PersistentKeepalive` (`0–65535`).
-- `[TCPClientTunnel]` and `[UDPProxyTunnel]` require a **numeric loopback** `BindAddress` (`127.0.0.0/8` or `[::1]`, port `1–65535`) and a **numeric** `Target` (`IPv4:port` or `[IPv6]:port`). `[UDPProxyTunnel]` also accepts `InactivityTimeout` (seconds).
+- `[TCPClientTunnel]` and `[UDPProxyTunnel]` require a **numeric loopback** `BindAddress` (`127.0.0.0/8` or `[::1]`, port `1–65535`) and a **numeric** `Target` (`IPv4:port` or `[IPv6]:port`). `[UDPProxyTunnel]` also accepts `InactivityTimeout` in seconds, see [Outbound Tunnels](#outbound-tunnels).
 - `[TCPServerTunnel]` and `[UDPServerTunnel]` open a port to remote peers, see [Inbound Ports](#inbound-ports).
 - Optional top-level `WGConfig` must be a non-symlink relative path strictly inside `<configDir>` containing only `[Interface]` and `[Peer]` sections; its contents are validated and inlined into the private runtime snapshot. It cannot be nested or combined with `[Interface]`/`[Peer]` sections in `wireproxy.conf`, and cannot be a file that the mod writes itself, such as `wireguard.pub`.
 - Syntax is deliberately stricter than `wireproxy`'s own parser. Unknown directives, repeated directives within a section (use one comma-separated list), quoted directive names, non-ASCII characters outside comments, line continuations, inline `#`/`;` comments directly after a value without a preceding space or tab, and numbers or IPv4 octets with leading zeros are rejected. Section headers are the exception for comments: `[Interface]#comment` and `[Interface] ;comment` are both accepted. Errors name the line, never its content.
@@ -99,6 +99,30 @@ PersistentKeepalive = 25
 # Target = 10.10.0.1:24454
 # InactivityTimeout = 60
 ```
+
+### Tunnel Types
+
+Client tunnels let software on this host reach a service on the remote side. Server tunnels let the remote side reach a service on this host. **`[UDPProxyTunnel]` is the UDP counterpart of `[TCPClientTunnel]`, despite its name.** It has nothing to do with mc-proxy or the PROXY protocol.
+
+| | `[TCPClientTunnel]` | `[UDPProxyTunnel]` | `[TCPServerTunnel]` | `[UDPServerTunnel]` |
+| --- | --- | --- | --- | --- |
+| Direction | outbound: this host → remote | outbound: this host → remote | inbound: remote → this host | inbound: remote → this host |
+| Protocol | TCP | UDP | TCP | UDP |
+| Listens on | `BindAddress`, loopback on this host | `BindAddress`, loopback on this host | `ListenPort`, inside the tunnel only | `ListenPort`, inside the tunnel only |
+| Forwards to | `Target`, an address on the remote side | `Target`, an address on the remote side | `Target`, loopback on this host | `Target`, loopback on this host |
+| Required keys | `BindAddress`, `Target` | `BindAddress`, `Target` | `ListenPort`, `Target` | `ListenPort`, `Target` |
+| Optional keys | none | `InactivityTimeout` (default: never) | none | `InactivityTimeout` (default: `60`) |
+| Limit per section | no fixed limit | no fixed limit | 1024 connections | 1024 sessions |
+
+### Outbound Tunnels
+
+Local software connects to `BindAddress` as if the remote service ran on this host. In the commented examples above, `127.0.0.1:25566` leads to TCP port `25565` of the peer `10.10.0.1`, and `127.0.0.1:24454` leads to its UDP port `24454`. `Target` must be covered by the `AllowedIPs` of a `[Peer]`.
+
+UDP has no connections, so `[UDPProxyTunnel]` keeps one session per local IP and port, and sends replies back through it. `InactivityTimeout` decides when an idle session ends:
+
+- **Omitted or `0`:** idle sessions never end, only on a connection error or when the tunnel stops. Every new local port then uses up more memory, so set a value such as `60` for software that changes ports often.
+- **Above `0`:** a session ends after this many seconds without any datagram. This is checked every 10 seconds, so it can take up to 10 seconds longer. The next local datagram opens a new session.
+- **Traffic in either direction keeps a session alive.** This differs from `[UDPServerTunnel]`, where only datagrams from the remote side count, the default is `60`, and the timeout cannot be turned off (see [Inbound Ports](#inbound-ports)).
 
 ### Inbound Ports
 
