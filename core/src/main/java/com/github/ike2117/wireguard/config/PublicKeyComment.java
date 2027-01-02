@@ -27,6 +27,9 @@ final class PublicKeyComment {
      * @param publicKey the key in use, or {@code null} if unknown
      */
     static String update(String content, String publicKey, boolean insert) {
+        if (content.startsWith("\uFEFF")) {
+            return "\uFEFF" + update(content.substring(1), publicKey, insert); // has to stay the first character
+        }
         String shown = publicKey == null ? UNKNOWN : publicKey;
         Matcher comment = LINE.matcher(content);
         if (comment.find()) {
@@ -52,8 +55,6 @@ final class PublicKeyComment {
             }
             start = end + 1;
         }
-        // A byte order mark has to stay the first character.
-        int top = content.startsWith("\uFEFF") ? 1 : 0;
-        return content.substring(0, top) + line + newline + content.substring(top);
+        return line + newline + content;
     }
 }

@@ -5,20 +5,15 @@ import com.github.ike2117.wireguard.config.DeviceKeyStore.DeviceKey;
 import com.github.ike2117.wireguard.config.StrictIniParser.Section;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
-import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -88,6 +83,11 @@ public final class WireProxyConfigManager {
     /** Value of {@code PrivateKey} in default files of earlier versions; counts as no key. */
     private static final String PRIVATE_KEY_PLACEHOLDER = "REPLACE_WITH_YOUR_PRIVATE_KEY";
 
+    /** Files the mod writes itself, which a {@code WGConfig} would lose its content to. */
+    private static final List<String> RESERVED_FILE_NAMES = List.of(
+        CONFIG_FILE_NAME, RUNTIME_CONFIG_FILE_NAME, PRIVATE_KEY_FILE_NAME, DeviceKeyStore.PUBLIC_KEY_FILE_NAME
+    );
+
     /** {@code publicKey} belongs to the private key in use; {@code null} if there is none or it is unknown. */
     public record ResolutionResult(
         boolean configured,
@@ -101,7 +101,15 @@ public final class WireProxyConfigManager {
         boolean usesUdpServerTunnel,
         String publicKey,
         boolean createdKey
-    ) {}
+    ) {
+        /** Omits the secrets, unlike the default record representation. */
+        @Override
+        public String toString() {
+            return "ResolutionResult[configured=" + configured + ", effectiveConfigPath=" + effectiveConfigPath
+                + ", createdDefaultFile=" + createdDefaultFile + ", unconfiguredReason=" + unconfiguredReason
+                + ", publicKey=" + publicKey + ", createdKey=" + createdKey + "]";
+        }
+    }
 
     private final Map<String, String> env;
 
@@ -123,12 +131,16 @@ public final class WireProxyConfigManager {
         Files.createDirectories(configDir);
 
         Path configFile = configDir.resolve(CONFIG_FILE_NAME);
-        rejectSymlink(configFile, CONFIG_FILE_NAME);
+        PrivateFiles.rejectSymlink(configFile, CONFIG_FILE_NAME);
 
         boolean createdDefault = false;
         if (!Files.exists(configFile, LinkOption.NOFOLLOW_LINKS)) {
-            writePrivateFile(configFile, defaultTemplate());
-            createdDefault = true;
+            try {
+                PrivateFiles.create(configFile, defaultTemplate());
+                createdDefault = true;
+            } catch (FileAlreadyExistsException e) {
+                // Created by someone else in the meantime, so it is used like any existing file.
+            }
         } else if (!Files.isRegularFile(configFile, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException(CONFIG_FILE_NAME + " must be a regular file");
         }
@@ -137,12 +149,14 @@ public final class WireProxyConfigManager {
         ClientConfig config;
         String snapshotContent;
         DeviceKey key = null;
+        boolean generate = false;
         List<String> warnings = new ArrayList<>();
         try {
-            List<Section> sections = assembleSections(configDir, content);
-            boolean generate = needsGeneratedKey(sections);
+            Map<String, String> overrides = collectActiveOverrides();
+            List<Section> sections = assembleSections(configDir, content, overrides);
+            generate = !overrides.containsKey(ENV_PRIVATE_KEY) && needsGeneratedKey(sections);
             try {
-                key = resolveKey(configDir, sections, generate);
+                key = resolveKey(configDir, sections, generate, warnings);
             } finally {
                 updatePublicKeyComment(configFile, content, key, generate, warnings);
             }
@@ -169,10 +183,15 @@ public final class WireProxyConfigManager {
             );
         }
 
+        // Only now, so that a rejected configuration does not change which key counts as the last used one.
+        if (!generate) {
+            DeviceKeyStore.record(configDir, key.publicKey(), warnings);
+        }
+
         // Always materialize a private 0600 snapshot so watchdog restarts can never be bypassed by
         // modifying wireproxy.conf or an external WGConfig while running.
         Path runtimeFile = configDir.resolve(RUNTIME_CONFIG_FILE_NAME);
-        writePrivateFile(runtimeFile, snapshotContent);
+        PrivateFiles.write(runtimeFile, snapshotContent);
         String snapshotSha256 = BinaryExtractor.sha256(
             new ByteArrayInputStream(snapshotContent.getBytes(StandardCharsets.UTF_8))
         );
@@ -192,7 +211,10 @@ public final class WireProxyConfigManager {
         );
     }
 
-    /** Whether the only {@code [Interface]} has no key at all. Any other value, even an invalid one, is the operator's. */
+    /**
+     * Whether the only {@code [Interface]} in the files has no key at all. Any other value, even an invalid one, is
+     * the operator's, and so is every {@code WG_PRIVATE_KEY}.
+     */
     private static boolean needsGeneratedKey(List<Section> sections) {
         List<Section> interfaces = interfaces(sections);
         if (interfaces.size() != 1) {
@@ -210,7 +232,7 @@ public final class WireProxyConfigManager {
      * Puts the stored or newly generated key into a configuration that has none. Returns {@code null} if there is
      * no {@code [Interface]}, which validation reports afterwards.
      */
-    private DeviceKey resolveKey(Path configDir, List<Section> sections, boolean generate)
+    private DeviceKey resolveKey(Path configDir, List<Section> sections, boolean generate, List<String> warnings)
         throws IOException, ConfigIssueException {
         List<Section> interfaces = interfaces(sections);
         if (interfaces.isEmpty()) {
@@ -221,9 +243,9 @@ public final class WireProxyConfigManager {
         }
         Map<String, String> values = interfaces.get(0).values();
         if (!generate) {
-            return DeviceKeyStore.useConfigured(configDir, ClientConfig.privateKey(values, env));
+            return DeviceKeyStore.configured(ClientConfig.privateKey(values, env));
         }
-        DeviceKey key = DeviceKeyStore.loadOrCreate(configDir);
+        DeviceKey key = DeviceKeyStore.loadOrCreate(configDir, warnings);
         values.put("privatekey", key.privateKey());
         return key;
     }
@@ -241,7 +263,8 @@ public final class WireProxyConfigManager {
         List<String> warnings
     ) {
         try {
-            String original = decode(configFile, readBytes(configFile));
+            byte[] bytes = PrivateFiles.read(configFile);
+            String original = decode(configFile, bytes);
             String updated = PublicKeyComment.update(original, key == null ? null : key.publicKey(), generated);
             if (updated.equals(original)) {
                 return;
@@ -250,13 +273,20 @@ public final class WireProxyConfigManager {
             if (!Files.isWritable(configFile)) {
                 throw new AccessDeniedException(CONFIG_FILE_NAME);
             }
-            // The comment must never change what the file means, nor undo an edit made in the meantime.
+            // The comment must never change what the file means.
             if (!withoutByteOrderMark(original).equals(content)
                 || !StrictIniParser.parse(withoutByteOrderMark(updated), CONFIG_FILE_NAME)
                     .equals(StrictIniParser.parse(content, CONFIG_FILE_NAME))) {
                 throw new IOException("the file changed in the meantime");
             }
-            write(configFile, updated, true, permissionsOf(configFile));
+            Path temp = PrivateFiles.prepare(configFile, updated);
+            try {
+                if (!PrivateFiles.replaceIfUnchanged(temp, configFile, bytes)) {
+                    throw new IOException("the file changed in the meantime");
+                }
+            } finally {
+                Files.deleteIfExists(temp);
+            }
         } catch (IOException | ConfigIssueException | SecurityException e) {
             warnings.add("Could not update the public key comment in " + CONFIG_FILE_NAME
                 + " (" + e.getClass().getSimpleName() + "); it may be missing or out of date");
@@ -264,9 +294,9 @@ public final class WireProxyConfigManager {
     }
 
     /** Assembles outer file, optional {@code WGConfig} and environment overrides, still without validation. */
-    private List<Section> assembleSections(Path configDir, String content) throws IOException, ConfigIssueException {
+    private static List<Section> assembleSections(Path configDir, String content, Map<String, String> overrides)
+        throws IOException, ConfigIssueException {
         List<Section> sections = StrictIniParser.parse(content, CONFIG_FILE_NAME);
-        Map<String, String> overrides = collectActiveOverrides();
 
         String wgConfig = sections.get(0).values().get("wgconfig");
         if (wgConfig != null) {
@@ -368,6 +398,13 @@ public final class WireProxyConfigManager {
         if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(candidate)) {
             throw new ConfigIssueException("WGConfig file is not a readable regular file");
         }
+        // By identity, which also covers case-insensitive names, short names and hard links.
+        for (String reserved : RESERVED_FILE_NAMES) {
+            Path file = configDir.resolve(reserved);
+            if (Files.exists(file) && Files.isSameFile(candidate, file)) {
+                throw new ConfigIssueException("WGConfig must not refer to a file managed by the mod (" + reserved + ")");
+            }
+        }
         Path candidateReal = candidate.toRealPath();
         if (!candidateReal.startsWith(baseReal)) {
             throw new ConfigIssueException("WGConfig path escapes the config directory");
@@ -377,13 +414,7 @@ public final class WireProxyConfigManager {
 
     /** Reads a config file without following a symlink swapped in after the earlier path checks. */
     static String readConfig(Path file) throws IOException {
-        return withoutByteOrderMark(decode(file, readBytes(file)));
-    }
-
-    private static byte[] readBytes(Path file) throws IOException {
-        try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            return in.readAllBytes();
-        }
+        return withoutByteOrderMark(decode(file, PrivateFiles.read(file)));
     }
 
     /** Windows editors may prepend a byte order mark, which wireproxy accepts too. */
@@ -396,65 +427,6 @@ public final class WireProxyConfigManager {
             return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
         } catch (CharacterCodingException e) {
             throw new IOException(file.getFileName() + " is not valid UTF-8 text", e);
-        }
-    }
-
-    static void rejectSymlink(Path path, String description) throws IOException {
-        if (Files.isSymbolicLink(path)) {
-            throw new IOException("Refusing to use symbolic link for " + description + ": " + path.toAbsolutePath());
-        }
-    }
-
-    private static Set<PosixFilePermission> permissionsOf(Path file) throws IOException {
-        try {
-            return Files.getPosixFilePermissions(file, LinkOption.NOFOLLOW_LINKS);
-        } catch (UnsupportedOperationException e) {
-            return null;
-        }
-    }
-
-    /**
-     * Atomically writes {@code content} so that it is never readable by other users: on POSIX file systems
-     * {@link Files#createTempFile} creates the file as {@code 0600} before any secret is written to it.
-     */
-    static void writePrivateFile(Path target, String content) throws IOException {
-        write(target, content, true, null);
-    }
-
-    /** Like {@link #writePrivateFile}, but fails if {@code target} exists, and the content survives a power loss. */
-    static void createPrivateFile(Path target, String content) throws IOException {
-        write(target, content, false, null);
-    }
-
-    /** @param permissions POSIX permissions instead of {@code 0600}, or {@code null} */
-    private static void write(Path target, String content, boolean replace, Set<PosixFilePermission> permissions)
-        throws IOException {
-        rejectSymlink(target, target.getFileName().toString());
-        Path temp = Files.createTempFile(target.getParent(), ".wireproxy-", ".tmp");
-        try {
-            try (FileChannel out = FileChannel.open(temp, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                ByteBuffer bytes = ByteBuffer.wrap(content.getBytes(StandardCharsets.UTF_8));
-                while (bytes.hasRemaining()) {
-                    out.write(bytes);
-                }
-                out.force(true);
-            }
-            if (permissions != null) {
-                Files.setPosixFilePermissions(temp, permissions);
-            }
-            rejectSymlink(target, target.getFileName().toString());
-            if (!replace) {
-                // An atomic move would replace a file that exists.
-                Files.move(temp, target);
-                return;
-            }
-            try {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } finally {
-            Files.deleteIfExists(temp);
         }
     }
 

@@ -15,9 +15,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -108,7 +114,6 @@ class DeviceKeyTest {
         assertEquals(0, raw[0] & 7);
         assertEquals(64, raw[31] & 192);
         assertFalse(Files.readString(conf).contains(key));
-        assertFalse(first.toString().contains(key));
 
         // The operator fills in the peer, or even starts over with a new file.
         ResolutionResult second = prepare(NO_KEY);
@@ -117,6 +122,7 @@ class DeviceKeyTest {
         assertEquals(first.publicKey(), second.publicKey());
         assertTrue(snapshot().contains("PrivateKey = " + key + "\n"));
         assertTrue(second.redactSecrets().contains(key));
+        assertFalse(second.toString().contains(key), "toString must not contain the private key");
         Files.delete(conf);
         assertEquals(first.publicKey(), new WireProxyConfigManager(Map.of()).prepareConfig(tempDir).publicKey());
         assertEquals(key, Files.readString(keyFile).strip());
@@ -144,7 +150,10 @@ class DeviceKeyTest {
             ALICE_PRIVATE.substring(1) }) {
             assertHalted(prepare(withKey(value), Map.of("BLANK", "")), "[Interface] PrivateKey");
         }
-        assertHalted(prepare(NO_KEY, Map.of("WG_PRIVATE_KEY", "broken")), "[Interface] PrivateKey");
+        for (String override : new String[] { "broken", "REPLACE_WITH_YOUR_PRIVATE_KEY" }) {
+            assertHalted(prepare(NO_KEY, Map.of("WG_PRIVATE_KEY", override)), "[Interface] PrivateKey");
+            assertHalted(prepare(withKey(ALICE_PRIVATE), Map.of("WG_PRIVATE_KEY", override)), "[Interface] PrivateKey");
+        }
         assertHalted(prepare("[Interface\n"), "line 1");
         assertHalted(prepare(PEER), "[Interface] section");
         assertHalted(prepare("[Interface]\n" + NO_KEY), "exactly one [Interface]");
@@ -203,7 +212,7 @@ class DeviceKeyTest {
         Files.writeString(keyFile, key);
         assertEquals(publicKey, prepare(NO_KEY).publicKey());
         // The public key can be derived again, so losing only that is harmless.
-        for (String damaged : new String[] { null, "", "x" }) {
+        for (String damaged : new String[] { null, "" }) {
             if (damaged == null) {
                 Files.delete(publicFile);
             } else {
@@ -211,6 +220,83 @@ class DeviceKeyTest {
             }
             assertEquals(publicKey, prepare(NO_KEY).publicKey());
             assertEquals(publicKey, Files.readString(publicFile).strip());
+        }
+    }
+
+    @Test
+    void rejectedConfigDoesNotChangeTheRecordedKey() throws Exception {
+        prepare(withKey(ALICE_PRIVATE));
+        String otherKey = withKey(BOB_PRIVATE);
+        for (String rejected : new String[] {
+            otherKey.replace("198.51.100.10:51820", "wg.example.com:51820"),
+            otherKey + "[TCPServerTunnel]\nListenPort = 1\nTarget = 192.0.2.1:1\n"
+        }) {
+            assertFalse(prepare(rejected).configured());
+            assertEquals(ALICE_PUBLIC, Files.readString(publicFile).strip());
+        }
+        assertTrue(prepare(otherKey).configured());
+        assertEquals(BOB_PUBLIC, Files.readString(publicFile).strip());
+    }
+
+    @Test
+    void neverOverwritesOtherContentInManagedFiles() throws Exception {
+        String device = withKey(ALICE_PRIVATE);
+        for (Path managed : new Path[] { publicFile, keyFile }) {
+            Files.writeString(managed, device);
+            assertHalted(prepare("WGConfig = " + managed.getFileName() + "\n"), "managed by the mod");
+            if (HostPlatform.detect().isPosix()) {
+                Path alias = tempDir.resolve("alias.conf");
+                Files.createLink(alias, managed);
+                assertHalted(prepare("WGConfig = ./alias.conf\n"), "managed by the mod");
+                Files.delete(alias);
+            }
+            assertEquals(device, Files.readString(managed));
+            Files.delete(managed);
+        }
+        // Without a reference to it, unrelated content is kept as well, and the tunnel still works.
+        Files.writeString(publicFile, device);
+        for (String conf : new String[] { device, device.replace(ALICE_PRIVATE, "$KEY") }) {
+            ResolutionResult result = prepare(conf, Map.of("KEY", BOB_PRIVATE));
+            assertTrue(result.configured(), result.unconfiguredReason());
+            assertTrue(result.warnings().stream().anyMatch(w -> w.contains("was left alone")), result.warnings().toString());
+            assertEquals(device, Files.readString(publicFile));
+        }
+        assertHalted(prepare(NO_KEY), "the private key of this server is gone");
+        assertEquals(device, Files.readString(publicFile));
+    }
+
+    @Test
+    void serversSharingADirectoryAgreeOnOneKey() throws Exception {
+        int servers = 6;
+        ExecutorService pool = Executors.newFixedThreadPool(servers);
+        try {
+            for (int round = 0; round < 40; round++) {
+                Path dir = Files.createTempDirectory(tempDir, "shared");
+                CyclicBarrier barrier = new CyclicBarrier(servers);
+                List<Future<ResolutionResult>> results = new ArrayList<>();
+                for (int i = 0; i < servers; i++) {
+                    results.add(pool.submit(() -> {
+                        barrier.await();
+                        return new WireProxyConfigManager(Map.of()).prepareConfig(dir);
+                    }));
+                }
+                for (Future<ResolutionResult> result : results) {
+                    result.get();
+                }
+                String stored = DeviceKeyStore.derive(Files.readString(dir.resolve("wireguard.key")).strip());
+                int created = 0;
+                int createdDefaults = 0;
+                for (Future<ResolutionResult> result : results) {
+                    assertEquals(stored, result.get().publicKey(), result.get().toString());
+                    created += result.get().createdKey() ? 1 : 0;
+                    createdDefaults += result.get().createdDefaultFile() ? 1 : 0;
+                }
+                assertEquals(1, created);
+                assertEquals(1, createdDefaults);
+                assertEquals(stored, Files.readString(dir.resolve("wireguard.pub")).strip());
+            }
+        } finally {
+            pool.shutdownNow();
         }
     }
 
@@ -300,7 +386,12 @@ class DeviceKeyTest {
 
     @Test
     void commentGoesToTheTopWithoutInterfaceSection() {
-        assertEquals(comment("K") + "\nWGConfig = a\n", PublicKeyComment.update("WGConfig = a\n", "K", true));
+        for (String mark : new String[] { "", "\uFEFF" }) {
+            String first = PublicKeyComment.update(mark + "WGConfig = a\n", "K", true);
+            assertEquals(mark + comment("K") + "\nWGConfig = a\n", first);
+            assertEquals(first, PublicKeyComment.update(first, "K", true));
+            assertEquals(mark + comment("L") + "\nWGConfig = a\n", PublicKeyComment.update(first, "L", true));
+        }
         assertEquals("[Interface]\n" + comment("K"), PublicKeyComment.update("[Interface]", "K", true));
         assertEquals("# [Interface]\n[Interface]\n" + comment("K") + "\n",
             PublicKeyComment.update("# [Interface]\n[Interface]\n", "K", true));

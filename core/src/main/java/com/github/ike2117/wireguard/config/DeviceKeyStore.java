@@ -1,11 +1,10 @@
 package com.github.ike2117.wireguard.config;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -18,6 +17,7 @@ import java.security.spec.NamedParameterSpec;
 import java.security.spec.XECPrivateKeySpec;
 import java.security.spec.XECPublicKeySpec;
 import java.util.Base64;
+import java.util.List;
 import javax.crypto.KeyAgreement;
 
 /**
@@ -45,11 +45,13 @@ final class DeviceKeyStore {
     private DeviceKeyStore() {}
 
     /** Returns the stored key. Creates one only if there is no trace of an earlier key. */
-    static DeviceKey loadOrCreate(Path configDir) throws IOException, ConfigIssueException {
+    static DeviceKey loadOrCreate(Path configDir, List<String> warnings)
+        throws IOException, ConfigIssueException {
         Path keyFile = configDir.resolve(PRIVATE_KEY_FILE_NAME);
         Path publicFile = configDir.resolve(PUBLIC_KEY_FILE_NAME);
-        String stored = readIfPresent(keyFile);
+        // In this order: another process that creates both at the same time writes the private key first.
         String recorded = readIfPresent(publicFile);
+        String stored = readIfPresent(keyFile);
         boolean created = false;
         if (stored == null) {
             if (recorded != null) {
@@ -62,8 +64,12 @@ final class DeviceKeyStore {
             String generated = generate();
             // Fails before anything is stored if this Java runtime has no X25519.
             derive(generated);
-            WireProxyConfigManager.createPrivateFile(keyFile, generated + "\n");
-            created = true;
+            try {
+                PrivateFiles.create(keyFile, generated + "\n");
+                created = true;
+            } catch (FileAlreadyExistsException e) {
+                // Another process was faster; both use its key.
+            }
             stored = readIfPresent(keyFile);
         }
         if (!ClientConfig.isKey(stored)) {
@@ -81,28 +87,35 @@ final class DeviceKeyStore {
                     + " if the change is intended, and give the new public key to the remote proxy"
             );
         }
-        if (!publicKey.equals(recorded)) {
-            WireProxyConfigManager.writePrivateFile(publicFile, publicKey + "\n");
-        }
+        record(configDir, publicKey, warnings);
         return new DeviceKey(stored, publicKey, created);
     }
 
-    /**
-     * Records the public key of a private key that the operator configured, so that losing the configuration is
-     * noticed as well. Such a key must keep working on a Java runtime without X25519.
-     */
-    static DeviceKey useConfigured(Path configDir, String privateKey) throws IOException {
-        String publicKey;
+    /** A key of the operator. It must keep working on a Java runtime without X25519. */
+    static DeviceKey configured(String privateKey) {
         try {
-            publicKey = derive(privateKey);
+            return new DeviceKey(privateKey, derive(privateKey), false);
         } catch (ConfigIssueException e) {
             return new DeviceKey(privateKey, null, false);
         }
+    }
+
+    /**
+     * Records {@code publicKey} as the last used one, so that losing its private key is noticed. Content that is
+     * not a key was not written by this class and is left alone.
+     */
+    static void record(Path configDir, String publicKey, List<String> warnings) throws IOException {
         Path publicFile = configDir.resolve(PUBLIC_KEY_FILE_NAME);
-        if (!publicKey.equals(readIfPresent(publicFile))) {
-            WireProxyConfigManager.writePrivateFile(publicFile, publicKey + "\n");
+        String recorded = readIfPresent(publicFile);
+        if (publicKey == null || publicKey.equals(recorded)) {
+            return;
         }
-        return new DeviceKey(privateKey, publicKey, false);
+        if (recorded != null && !recorded.isEmpty() && !ClientConfig.isKey(recorded)) {
+            warnings.add(PUBLIC_KEY_FILE_NAME + " contains something other than a public key and was left alone. Move "
+                + "it away, so that the mod can keep the public key of this server there");
+            return;
+        }
+        PrivateFiles.write(publicFile, publicKey + "\n");
     }
 
     /** Equivalent to {@code wg genkey}. */
@@ -150,9 +163,9 @@ final class DeviceKeyStore {
 
     /** Only a file that certainly does not exist counts as absent; any other failure must not lead to a new key. */
     private static String readIfPresent(Path file) throws IOException {
-        WireProxyConfigManager.rejectSymlink(file, file.getFileName().toString());
-        try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        PrivateFiles.rejectSymlink(file, file.getFileName().toString());
+        try {
+            String text = new String(PrivateFiles.read(file), StandardCharsets.UTF_8);
             return (text.startsWith("\uFEFF") ? text.substring(1) : text).strip();
         } catch (NoSuchFileException e) {
             return null;
