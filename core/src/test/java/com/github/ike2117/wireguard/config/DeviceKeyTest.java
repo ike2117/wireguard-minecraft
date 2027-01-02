@@ -1,0 +1,309 @@
+package com.github.ike2117.wireguard.config;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.github.ike2117.wireguard.binary.HostPlatform;
+import com.github.ike2117.wireguard.config.WireProxyConfigManager.ResolutionResult;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.Map;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class DeviceKeyTest {
+    /** RFC 7748, section 6.1. */
+    private static final String ALICE_PRIVATE =
+        base64("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    private static final String ALICE_PUBLIC =
+        base64("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    private static final String BOB_PRIVATE =
+        base64("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    private static final String BOB_PUBLIC =
+        base64("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+
+    private static final String PEER = """
+
+        [Peer]
+        PublicKey = %s
+        Endpoint = 198.51.100.10:51820
+        AllowedIPs = 10.10.0.1/32
+        """.formatted(BOB_PUBLIC);
+    private static final String NO_KEY = "[Interface]\nAddress = 10.10.0.2/32\n" + PEER;
+
+    @TempDir
+    Path tempDir;
+
+    private Path conf;
+    private Path keyFile;
+    private Path publicFile;
+
+    @BeforeEach
+    void paths() {
+        conf = tempDir.resolve("wireproxy.conf");
+        keyFile = tempDir.resolve("wireguard.key");
+        publicFile = tempDir.resolve("wireguard.pub");
+    }
+
+    private static String base64(String hex) {
+        return Base64.getEncoder().encodeToString(HexFormat.of().parseHex(hex));
+    }
+
+    private static String withKey(String value) {
+        return NO_KEY.replace("[Interface]\n", "[Interface]\nPrivateKey = " + value + "\n");
+    }
+
+    private static String comment(String key) {
+        return "# Your public key (give this to the proxy): " + key;
+    }
+
+    private ResolutionResult prepare(String content, Map<String, String> env) throws IOException {
+        Files.writeString(conf, content);
+        return new WireProxyConfigManager(env).prepareConfig(tempDir);
+    }
+
+    private ResolutionResult prepare(String content) throws IOException {
+        return prepare(content, Map.of());
+    }
+
+    private String snapshot() throws IOException {
+        return Files.readString(tempDir.resolve(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME));
+    }
+
+    private void assertHalted(ResolutionResult result, String reason) {
+        assertFalse(result.configured());
+        assertTrue(result.unconfiguredReason().contains(reason), result.unconfiguredReason());
+        assertNull(result.publicKey());
+        assertFalse(Files.exists(tempDir.resolve(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME)));
+    }
+
+    @Test
+    void derivesPublicKeysOfRfc7748() throws Exception {
+        assertEquals(ALICE_PUBLIC, DeviceKeyStore.derive(ALICE_PRIVATE));
+        assertEquals(BOB_PUBLIC, DeviceKeyStore.derive(BOB_PRIVATE));
+    }
+
+    @Test
+    void generatesOnceAndKeepsTheKey() throws Exception {
+        ResolutionResult first = new WireProxyConfigManager(Map.of()).prepareConfig(tempDir);
+        assertFalse(first.configured());
+        assertTrue(first.createdKey());
+        String key = Files.readString(keyFile).strip();
+        assertEquals(DeviceKeyStore.derive(key), first.publicKey());
+        assertEquals(first.publicKey(), Files.readString(publicFile).strip());
+        byte[] raw = Base64.getDecoder().decode(key);
+        assertEquals(32, raw.length);
+        assertEquals(0, raw[0] & 7);
+        assertEquals(64, raw[31] & 192);
+        assertFalse(Files.readString(conf).contains(key));
+        assertFalse(first.toString().contains(key));
+
+        // The operator fills in the peer, or even starts over with a new file.
+        ResolutionResult second = prepare(NO_KEY);
+        assertTrue(second.configured(), second.unconfiguredReason());
+        assertFalse(second.createdKey());
+        assertEquals(first.publicKey(), second.publicKey());
+        assertTrue(snapshot().contains("PrivateKey = " + key + "\n"));
+        assertTrue(second.redactSecrets().contains(key));
+        Files.delete(conf);
+        assertEquals(first.publicKey(), new WireProxyConfigManager(Map.of()).prepareConfig(tempDir).publicKey());
+        assertEquals(key, Files.readString(keyFile).strip());
+
+        if (HostPlatform.detect().isPosix()) {
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(keyFile)));
+        }
+        try (var files = Files.list(tempDir)) {
+            assertFalse(files.anyMatch(file -> file.toString().endsWith(".tmp")));
+        }
+
+        Path other = Files.createDirectory(tempDir.resolve("other"));
+        assertNotEquals(first.publicKey(), new WireProxyConfigManager(Map.of()).prepareConfig(other).publicKey());
+    }
+
+    @Test
+    void generatesForEmptyKeyAndOldPlaceholderOnly() throws Exception {
+        for (String none : new String[] { "", "REPLACE_WITH_YOUR_PRIVATE_KEY" }) {
+            assertTrue(prepare(withKey(none), Map.of("WG_PRIVATE_KEY", " ")).configured());
+            assertTrue(Files.exists(keyFile));
+            Files.delete(keyFile);
+            Files.delete(publicFile);
+        }
+        for (String value : new String[] { "$UNSET", "$BLANK", "<BACKEND_PRIVATE_KEY>", "CHANGEME", "not-a-key",
+            ALICE_PRIVATE.substring(1) }) {
+            assertHalted(prepare(withKey(value), Map.of("BLANK", "")), "[Interface] PrivateKey");
+        }
+        assertHalted(prepare(NO_KEY, Map.of("WG_PRIVATE_KEY", "broken")), "[Interface] PrivateKey");
+        assertHalted(prepare("[Interface\n"), "line 1");
+        assertHalted(prepare(PEER), "[Interface] section");
+        assertHalted(prepare("[Interface]\n" + NO_KEY), "exactly one [Interface]");
+        assertHalted(prepare("WGConfig = missing.conf\n"), "WGConfig file does not exist");
+        assertFalse(Files.exists(keyFile));
+        assertFalse(Files.exists(publicFile));
+    }
+
+    @Test
+    void usesKeysOfTheOperatorFromEverySource() throws Exception {
+        Files.writeString(tempDir.resolve("wg0.conf"), withKey(ALICE_PRIVATE));
+        for (ResolutionResult result : new ResolutionResult[] {
+            prepare(withKey(ALICE_PRIVATE)),
+            prepare(withKey("$KEY"), Map.of("KEY", ALICE_PRIVATE)),
+            prepare(NO_KEY, Map.of("WG_PRIVATE_KEY", ALICE_PRIVATE)),
+            prepare("WGConfig = wg0.conf\n")
+        }) {
+            assertTrue(result.configured(), result.unconfiguredReason());
+            assertEquals(ALICE_PUBLIC, result.publicKey());
+            assertFalse(result.createdKey());
+            assertFalse(Files.exists(keyFile));
+            assertTrue(snapshot().contains("PrivateKey = " + ALICE_PRIVATE + "\n"));
+        }
+        // Losing the configured key must not give this host a new identity.
+        assertHalted(prepare(NO_KEY), "the private key of this server is gone");
+        assertFalse(Files.exists(keyFile));
+        // Changing it on purpose is fine, and a stored key does not override it.
+        Files.writeString(keyFile, ALICE_PRIVATE);
+        assertEquals(BOB_PUBLIC, prepare(withKey(BOB_PRIVATE)).publicKey());
+        assertEquals(ALICE_PRIVATE, Files.readString(keyFile));
+    }
+
+    @Test
+    void lostOrDamagedKeyHaltsInsteadOfRotating() throws Exception {
+        String publicKey = prepare(NO_KEY).publicKey();
+        String key = Files.readString(keyFile);
+        assertTrue(Files.readString(conf).contains(comment(publicKey)));
+
+        Files.delete(keyFile);
+        assertHalted(new WireProxyConfigManager(Map.of()).prepareConfig(tempDir), "the private key of this server is gone");
+        assertFalse(Files.exists(keyFile));
+        assertTrue(Files.readString(conf).contains(comment("(unknown)")));
+        assertFalse(Files.readString(conf).contains(publicKey));
+
+        for (String damaged : new String[] { "", "\0\0\0", key.substring(4), "\uFFFD" }) {
+            Files.writeString(keyFile, damaged);
+            ResolutionResult result = prepare(NO_KEY);
+            assertHalted(result, "wireguard.key is damaged");
+            assertTrue(key.length() > 8 && !result.unconfiguredReason().contains(key.substring(4, 20)));
+            assertEquals(damaged, Files.readString(keyFile));
+        }
+        Files.writeString(keyFile, ALICE_PRIVATE);
+        assertHalted(prepare(NO_KEY), "does not belong to the last used public key");
+        assertEquals(publicKey, Files.readString(publicFile).strip());
+
+        Files.writeString(keyFile, key);
+        assertEquals(publicKey, prepare(NO_KEY).publicKey());
+        // The public key can be derived again, so losing only that is harmless.
+        for (String damaged : new String[] { null, "", "x" }) {
+            if (damaged == null) {
+                Files.delete(publicFile);
+            } else {
+                Files.writeString(publicFile, damaged);
+            }
+            assertEquals(publicKey, prepare(NO_KEY).publicKey());
+            assertEquals(publicKey, Files.readString(publicFile).strip());
+        }
+    }
+
+    @Test
+    void importsKeyFileAndRestrictsItsPermissions() throws Exception {
+        Files.writeString(keyFile, "\uFEFF" + ALICE_PRIVATE + "\r\n");
+        boolean posix = HostPlatform.detect().isPosix();
+        if (posix) {
+            Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-r--r--"));
+        }
+        ResolutionResult result = prepare(NO_KEY);
+        assertEquals(ALICE_PUBLIC, result.publicKey());
+        assertFalse(result.createdKey());
+        if (posix) {
+            assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(keyFile)));
+        }
+    }
+
+    @Test
+    void refusesSymlinksAndUnreadableKeyFiles() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX symlinks");
+        Path target = tempDir.resolve("target");
+        for (Path link : new Path[] { keyFile, publicFile }) {
+            Files.createSymbolicLink(link, target); // dangling: must not count as absent
+            assertThrows(IOException.class, () -> prepare(NO_KEY));
+            assertFalse(Files.exists(target));
+            Files.delete(link);
+        }
+        Files.createDirectory(keyFile);
+        assertThrows(IOException.class, () -> prepare(NO_KEY));
+        assertFalse(Files.exists(publicFile));
+    }
+
+    @Test
+    void commentIsTheOnlyChangeAndStaysAccurate() throws Exception {
+        String original = "\uFEFF# mine ü\r\n\r\n  [INTERFACE]  ; note\r\nAddress=10.10.0.2/32\r\n\r\n#x\r\n"
+            + PEER.strip().replace("\n", "\r\n");
+        boolean posix = HostPlatform.detect().isPosix();
+        Files.writeString(conf, original);
+        if (posix) {
+            Files.setPosixFilePermissions(conf, PosixFilePermissions.fromString("rw-r-----"));
+        }
+        WireProxyConfigManager manager = new WireProxyConfigManager(Map.of());
+        ResolutionResult result = manager.prepareConfig(tempDir);
+        assertTrue(result.configured(), result.unconfiguredReason());
+        assertEquals(
+            original.replace("; note\r\n", "; note\r\n" + comment(result.publicKey()) + "\r\n"),
+            Files.readString(conf)
+        );
+        if (posix) {
+            assertEquals("rw-r-----", PosixFilePermissions.toString(Files.getPosixFilePermissions(conf)));
+        }
+        // No write without a change.
+        Object before = Files.getLastModifiedTime(conf);
+        byte[] bytes = Files.readAllBytes(conf);
+        Thread.sleep(20);
+        manager.prepareConfig(tempDir);
+        assertEquals(before, Files.getLastModifiedTime(conf));
+        assertArrayEquals(bytes, Files.readAllBytes(conf));
+        assertFalse(snapshot().contains("Your public key"));
+
+        // Switching to an own key updates the comment, including text and position chosen by the operator.
+        String edited = withKey(ALICE_PRIVATE) + "  " + comment(result.publicKey()) + " (VPS 2)\n";
+        assertTrue(prepare(edited).configured());
+        assertEquals(edited.replace(result.publicKey(), ALICE_PUBLIC), Files.readString(conf));
+        prepare(edited.replace(ALICE_PRIVATE, "$UNSET"));
+        assertTrue(Files.readString(conf).endsWith(comment("(unknown)") + " (VPS 2)\n"));
+
+        // Files with an own key and no comment, and files that do not parse, are left alone.
+        for (String untouched : new String[] { withKey(ALICE_PRIVATE), comment(BOB_PUBLIC) + "\n[Interface\n" }) {
+            prepare(untouched);
+            assertEquals(untouched, Files.readString(conf));
+        }
+    }
+
+    @Test
+    void writeProtectedConfigStillWorksWithoutComment() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX permissions");
+        Files.writeString(conf, NO_KEY);
+        Files.setPosixFilePermissions(conf, PosixFilePermissions.fromString("r--r--r--"));
+        Assumptions.assumeFalse(Files.isWritable(conf), "Running as root");
+        ResolutionResult result = new WireProxyConfigManager(Map.of()).prepareConfig(tempDir);
+        assertTrue(result.configured(), result.unconfiguredReason());
+        assertEquals(NO_KEY, Files.readString(conf));
+        assertTrue(result.warnings().stream().anyMatch(w -> w.contains("public key comment")), result.warnings().toString());
+    }
+
+    @Test
+    void commentGoesToTheTopWithoutInterfaceSection() {
+        assertEquals(comment("K") + "\nWGConfig = a\n", PublicKeyComment.update("WGConfig = a\n", "K", true));
+        assertEquals("[Interface]\n" + comment("K"), PublicKeyComment.update("[Interface]", "K", true));
+        assertEquals("# [Interface]\n[Interface]\n" + comment("K") + "\n",
+            PublicKeyComment.update("# [Interface]\n[Interface]\n", "K", true));
+        assertEquals(comment("K") + "\r\n", PublicKeyComment.update(comment("").strip() + "\r\n", "K", false));
+    }
+}

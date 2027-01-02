@@ -112,6 +112,7 @@ public final class WireProxyManager implements AutoCloseable {
     private volatile boolean closed;
     private volatile Path activeBinaryPath;
     private volatile Path activeConfigPath;
+    private volatile String activePublicKey;
     private volatile Integer lastExitCode;
     private volatile String detailMessage;
 
@@ -196,6 +197,7 @@ public final class WireProxyManager implements AutoCloseable {
                 uptimeSeconds,
                 activeBinaryPath,
                 activeConfigPath,
+                activePublicKey,
                 lastExitCode,
                 detailMessage
             );
@@ -233,6 +235,7 @@ public final class WireProxyManager implements AutoCloseable {
         detailMessage = null;
         activeBinaryPath = null;
         activeConfigPath = null;
+        activePublicKey = null;
         state = WireProxyState.STARTING;
 
         Path configDir = platform.configDirectory();
@@ -252,9 +255,20 @@ public final class WireProxyManager implements AutoCloseable {
         Path configFile = configDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME).toAbsolutePath();
         WireProxyConfigManager.ResolutionResult config = configManager.prepareConfig(configDir);
         activeConfigPath = config.effectiveConfigPath();
+        activePublicKey = config.publicKey();
 
         if (config.createdDefaultFile()) {
             platform.logger().info("Generated default wireproxy configuration at " + configFile);
+        }
+        if (config.createdKey()) {
+            platform.logger().info(
+                "Generated a WireGuard key pair. The private key is in "
+                    + configDir.resolve(WireProxyConfigManager.PRIVATE_KEY_FILE_NAME).toAbsolutePath()
+                    + "; keep a backup and never share it"
+            );
+        }
+        if (config.publicKey() != null) {
+            platform.logger().info("WireGuard public key of this server (give this to the proxy): " + config.publicKey());
         }
         for (String warning : config.warnings()) {
             platform.logger().warn(warning);
@@ -264,8 +278,13 @@ public final class WireProxyManager implements AutoCloseable {
             detailMessage = config.unconfiguredReason();
             state = WireProxyState.UNCONFIGURED;
             platform.logger().warn(
-                "WireGuard tunnel halted (not configured): " + detailMessage + ". Edit " + configFile
-                    + " or set WG_PRIVATE_KEY / WG_PEER_PUBLIC_KEY / WG_ENDPOINT environment variables."
+                "WireGuard tunnel halted (not configured): " + detailMessage + ". "
+                    + (config.publicKey() == null
+                        ? "Edit " + configFile + " or set WG_PRIVATE_KEY / WG_PEER_PUBLIC_KEY / WG_ENDPOINT environment"
+                            + " variables."
+                        : "Next steps: 1. On the proxy, add a [Peer] with PublicKey = " + config.publicKey()
+                            + " 2. Put the proxy's own PublicKey and Endpoint into [Peer] of " + configFile
+                            + " (or set WG_PEER_PUBLIC_KEY / WG_ENDPOINT) 3. Run /wireguard reload, or restart the server")
             );
             return;
         }

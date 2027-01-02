@@ -232,10 +232,15 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels, Lis
         }
     }
 
+    /** The validated {@code PrivateKey} of an {@code [Interface]} section. */
+    static String privateKey(Map<String, String> values, Map<String, String> env) throws ConfigIssueException {
+        return key("[Interface] PrivateKey", expand("[Interface] PrivateKey", values.get("privatekey"), env));
+    }
+
     private static Interface parseInterface(Map<String, String> values, Map<String, String> env)
         throws ConfigIssueException {
         return new Interface(
-            key("[Interface] PrivateKey", expand("[Interface] PrivateKey", values.get("privatekey"), env)),
+            privateKey(values, env),
             list("[Interface] Address", values.get("address"), "IP addresses with an optional /prefix",
                 item -> item.indexOf('/') < 0 ? NetworkSyntax.ip(item) : NetworkSyntax.cidr(item)),
             list("[Interface] DNS", values.get("dns"), "IP addresses", NetworkSyntax::ip),
@@ -309,14 +314,20 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels, Lis
         if (isPlaceholderOrBlank(value)) {
             throw new ConfigIssueException(name + " is missing or still set to a placeholder value");
         }
-        try {
-            if (value.length() == 44 && Base64.getDecoder().decode(value).length == 32) {
-                return value;
-            }
-        } catch (IllegalArgumentException ignored) {
-            // Reported below without echoing the value.
+        if (!isKey(value)) {
+            throw new ConfigIssueException(
+                name + " is not a valid WireGuard key (expected 32 bytes encoded as base64)"
+            );
         }
-        throw new ConfigIssueException(name + " is not a valid WireGuard key (expected 32 bytes encoded as base64)");
+        return value;
+    }
+
+    static boolean isKey(String value) {
+        try {
+            return value != null && value.length() == 44 && Base64.getDecoder().decode(value).length == 32;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private static HostPort endpoint(String value) throws ConfigIssueException {

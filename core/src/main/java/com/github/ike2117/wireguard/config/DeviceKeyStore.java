@@ -1,0 +1,161 @@
+package com.github.ike2117.wireguard.config;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.SecureRandom;
+import java.security.spec.NamedParameterSpec;
+import java.security.spec.XECPrivateKeySpec;
+import java.security.spec.XECPublicKeySpec;
+import java.util.Base64;
+import javax.crypto.KeyAgreement;
+
+/**
+ * Keeps the WireGuard key of a host whose configuration has none, in the formats of {@code wg genkey} and
+ * {@code wg pubkey}.
+ *
+ * <p>{@code wireguard.pub} is not only there to be copied. It records the key that the remote side was told to
+ * trust, so a lost or changed private key stops the tunnel instead of silently giving this host a new identity.
+ */
+final class DeviceKeyStore {
+    static final String PRIVATE_KEY_FILE_NAME = "wireguard.key";
+    static final String PUBLIC_KEY_FILE_NAME = "wireguard.pub";
+
+    private static final int KEY_BYTES = 32;
+
+    /** {@code publicKey} is {@code null} if this Java runtime cannot derive it. */
+    record DeviceKey(String privateKey, String publicKey, boolean created) {
+        /** Omits the private key, unlike the default record representation. */
+        @Override
+        public String toString() {
+            return "DeviceKey[publicKey=" + publicKey + ", created=" + created + "]";
+        }
+    }
+
+    private DeviceKeyStore() {}
+
+    /** Returns the stored key. Creates one only if there is no trace of an earlier key. */
+    static DeviceKey loadOrCreate(Path configDir) throws IOException, ConfigIssueException {
+        Path keyFile = configDir.resolve(PRIVATE_KEY_FILE_NAME);
+        Path publicFile = configDir.resolve(PUBLIC_KEY_FILE_NAME);
+        String stored = readIfPresent(keyFile);
+        String recorded = readIfPresent(publicFile);
+        boolean created = false;
+        if (stored == null) {
+            if (recorded != null) {
+                throw new ConfigIssueException(
+                    "the private key of this server is gone: there is no PrivateKey and no " + PRIVATE_KEY_FILE_NAME
+                        + ", but " + PUBLIC_KEY_FILE_NAME + " shows that it had one. Restore the key from a backup, or "
+                        + "delete " + PUBLIC_KEY_FILE_NAME + " to get a new key, which the remote proxy must then be given"
+                );
+            }
+            String generated = generate();
+            // Fails before anything is stored if this Java runtime has no X25519.
+            derive(generated);
+            WireProxyConfigManager.createPrivateFile(keyFile, generated + "\n");
+            created = true;
+            stored = readIfPresent(keyFile);
+        }
+        if (!ClientConfig.isKey(stored)) {
+            throw new ConfigIssueException(
+                PRIVATE_KEY_FILE_NAME + " is damaged (expected 32 bytes encoded as base64). Restore it from a backup, or "
+                    + "delete it and " + PUBLIC_KEY_FILE_NAME + " to get a new key, which the remote proxy must then be given"
+            );
+        }
+        restrictPermissions(keyFile);
+        String publicKey = derive(stored);
+        if (ClientConfig.isKey(recorded) && !recorded.equals(publicKey)) {
+            throw new ConfigIssueException(
+                PRIVATE_KEY_FILE_NAME + " does not belong to the last used public key in " + PUBLIC_KEY_FILE_NAME
+                    + ". Restore the earlier private key, or delete " + PUBLIC_KEY_FILE_NAME
+                    + " if the change is intended, and give the new public key to the remote proxy"
+            );
+        }
+        if (!publicKey.equals(recorded)) {
+            WireProxyConfigManager.writePrivateFile(publicFile, publicKey + "\n");
+        }
+        return new DeviceKey(stored, publicKey, created);
+    }
+
+    /**
+     * Records the public key of a private key that the operator configured, so that losing the configuration is
+     * noticed as well. Such a key must keep working on a Java runtime without X25519.
+     */
+    static DeviceKey useConfigured(Path configDir, String privateKey) throws IOException {
+        String publicKey;
+        try {
+            publicKey = derive(privateKey);
+        } catch (ConfigIssueException e) {
+            return new DeviceKey(privateKey, null, false);
+        }
+        Path publicFile = configDir.resolve(PUBLIC_KEY_FILE_NAME);
+        if (!publicKey.equals(readIfPresent(publicFile))) {
+            WireProxyConfigManager.writePrivateFile(publicFile, publicKey + "\n");
+        }
+        return new DeviceKey(privateKey, publicKey, false);
+    }
+
+    /** Equivalent to {@code wg genkey}. */
+    private static String generate() {
+        byte[] key = new byte[KEY_BYTES];
+        new SecureRandom().nextBytes(key);
+        key[0] &= (byte) 248;
+        key[31] = (byte) ((key[31] & 127) | 64);
+        return Base64.getEncoder().encodeToString(key);
+    }
+
+    /**
+     * Equivalent to {@code wg pubkey}. Java 17 has no direct call for this, but a public key is by definition the
+     * X25519 function of the private key and the base point 9 (RFC 7748, section 6.1).
+     */
+    static String derive(String privateKey) throws ConfigIssueException {
+        try {
+            KeyFactory keys = KeyFactory.getInstance("X25519");
+            PrivateKey scalar = keys.generatePrivate(
+                new XECPrivateKeySpec(NamedParameterSpec.X25519, Base64.getDecoder().decode(privateKey))
+            );
+            PublicKey basePoint = keys.generatePublic(
+                new XECPublicKeySpec(NamedParameterSpec.X25519, BigInteger.valueOf(9))
+            );
+            KeyAgreement agreement = KeyAgreement.getInstance("X25519");
+            agreement.init(scalar);
+            agreement.doPhase(basePoint, true);
+            return Base64.getEncoder().encodeToString(agreement.generateSecret());
+        } catch (GeneralSecurityException | RuntimeException e) {
+            throw new ConfigIssueException(
+                "this Java runtime cannot create WireGuard keys (no X25519). Set [Interface] PrivateKey to a key made "
+                    + "with 'wg genkey', or use a full Java runtime"
+            );
+        }
+    }
+
+    /** A key that was copied here, for example from a backup, may be readable by other users. */
+    private static void restrictPermissions(Path file) {
+        try {
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+        } catch (IOException | UnsupportedOperationException | SecurityException ignored) {
+            // Best effort: the file may belong to another user or be on a file system without POSIX permissions.
+        }
+    }
+
+    /** Only a file that certainly does not exist counts as absent; any other failure must not lead to a new key. */
+    private static String readIfPresent(Path file) throws IOException {
+        WireProxyConfigManager.rejectSymlink(file, file.getFileName().toString());
+        try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return (text.startsWith("\uFEFF") ? text.substring(1) : text).strip();
+        } catch (NoSuchFileException e) {
+            return null;
+        }
+    }
+}

@@ -1,14 +1,16 @@
 package com.github.ike2117.wireguard.config;
 
 import com.github.ike2117.wireguard.binary.BinaryExtractor;
+import com.github.ike2117.wireguard.config.DeviceKeyStore.DeviceKey;
 import com.github.ike2117.wireguard.config.StrictIniParser.Section;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -16,6 +18,8 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,10 +46,14 @@ import java.util.Set;
  *       restarts. It is generated from the validated {@link ClientConfig}; source text is never copied.</li>
  * </ul>
  *
+ * <p>A configuration without a private key gets one from {@link DeviceKeyStore}. Its public key is shown in a
+ * comment of {@code wireproxy.conf}, the only thing ever changed in that file after its creation.
+ *
  * <p>Secret values ({@code PrivateKey}, {@code PresharedKey}) are never logged or included in error messages.
  */
 public final class WireProxyConfigManager {
     public static final String CONFIG_FILE_NAME = "wireproxy.conf";
+    public static final String PRIVATE_KEY_FILE_NAME = DeviceKeyStore.PRIVATE_KEY_FILE_NAME;
     public static final String RUNTIME_CONFIG_FILE_NAME = ".wireproxy-runtime.conf";
 
     public static final String ENV_PRIVATE_KEY = "WG_PRIVATE_KEY";
@@ -77,6 +85,10 @@ public final class WireProxyConfigManager {
         ENV_TARGET, "target"
     );
 
+    /** Value of {@code PrivateKey} in default files of earlier versions; counts as no key. */
+    private static final String PRIVATE_KEY_PLACEHOLDER = "REPLACE_WITH_YOUR_PRIVATE_KEY";
+
+    /** {@code publicKey} belongs to the private key in use; {@code null} if there is none or it is unknown. */
     public record ResolutionResult(
         boolean configured,
         Path effectiveConfigPath,
@@ -86,7 +98,9 @@ public final class WireProxyConfigManager {
         String unconfiguredReason,
         List<String> warnings,
         Set<String> redactSecrets,
-        boolean usesUdpServerTunnel
+        boolean usesUdpServerTunnel,
+        String publicKey,
+        boolean createdKey
     ) {}
 
     private final Map<String, String> env;
@@ -101,7 +115,7 @@ public final class WireProxyConfigManager {
 
     /**
      * Generates a default outbound-only {@code wireproxy.conf} if missing, applies any {@code WG_*}
-     * environment overrides, enforces strict validation, and writes a
+     * environment overrides, generates a key pair if none is configured, enforces strict validation, and writes a
      * private ({@code 0600}) runtime configuration snapshot for {@code wireproxy}.
      */
     public ResolutionResult prepareConfig(Path configDir) throws IOException {
@@ -122,8 +136,17 @@ public final class WireProxyConfigManager {
         String content = readConfig(configFile);
         ClientConfig config;
         String snapshotContent;
+        DeviceKey key = null;
+        List<String> warnings = new ArrayList<>();
         try {
-            config = loadClientConfig(configDir, content);
+            List<Section> sections = assembleSections(configDir, content);
+            boolean generate = needsGeneratedKey(sections);
+            try {
+                key = resolveKey(configDir, sections, generate);
+            } finally {
+                updatePublicKeyComment(configFile, content, key, generate, warnings);
+            }
+            config = ClientConfig.from(sections, env);
             snapshotContent = config.render();
             // The rendered document as a whole must mean exactly what was validated.
             if (!config.equals(ClientConfig.from(StrictIniParser.parse(snapshotContent, "snapshot"), Map.of()))) {
@@ -131,7 +154,19 @@ public final class WireProxyConfigManager {
             }
         } catch (ConfigIssueException e) {
             cleanupRuntimeConfig(configDir);
-            return unconfiguredResult(configFile, createdDefault, e.getMessage());
+            return new ResolutionResult(
+                false,
+                configFile,
+                null,
+                false,
+                createdDefault,
+                e.getMessage(),
+                List.copyOf(warnings),
+                Set.of(),
+                false,
+                key == null ? null : key.publicKey(),
+                key != null && key.created()
+            );
         }
 
         // Always materialize a private 0600 snapshot so watchdog restarts can never be bypassed by
@@ -141,6 +176,7 @@ public final class WireProxyConfigManager {
         String snapshotSha256 = BinaryExtractor.sha256(
             new ByteArrayInputStream(snapshotContent.getBytes(StandardCharsets.UTF_8))
         );
+        warnings.addAll(config.warnings());
         return new ResolutionResult(
             true,
             runtimeFile,
@@ -148,14 +184,87 @@ public final class WireProxyConfigManager {
             true,
             createdDefault,
             null,
-            config.warnings(),
+            List.copyOf(warnings),
             config.secrets(),
-            config.usesUdpServerTunnel()
+            config.usesUdpServerTunnel(),
+            key.publicKey(),
+            key.created()
         );
     }
 
-    /** Assembles outer file, optional {@code WGConfig} and environment overrides into one validated model. */
-    private ClientConfig loadClientConfig(Path configDir, String content) throws IOException, ConfigIssueException {
+    /** Whether the only {@code [Interface]} has no key at all. Any other value, even an invalid one, is the operator's. */
+    private static boolean needsGeneratedKey(List<Section> sections) {
+        List<Section> interfaces = interfaces(sections);
+        if (interfaces.size() != 1) {
+            return false;
+        }
+        String configured = interfaces.get(0).values().get("privatekey");
+        return configured == null || configured.isBlank() || configured.equals(PRIVATE_KEY_PLACEHOLDER);
+    }
+
+    private static List<Section> interfaces(List<Section> sections) {
+        return sections.stream().filter(section -> section.name().equals(StrictIniParser.INTERFACE)).toList();
+    }
+
+    /**
+     * Puts the stored or newly generated key into a configuration that has none. Returns {@code null} if there is
+     * no {@code [Interface]}, which validation reports afterwards.
+     */
+    private DeviceKey resolveKey(Path configDir, List<Section> sections, boolean generate)
+        throws IOException, ConfigIssueException {
+        List<Section> interfaces = interfaces(sections);
+        if (interfaces.isEmpty()) {
+            return null;
+        }
+        if (interfaces.size() > 1) {
+            throw new ConfigIssueException("exactly one [Interface] section is allowed");
+        }
+        Map<String, String> values = interfaces.get(0).values();
+        if (!generate) {
+            return DeviceKeyStore.useConfigured(configDir, ClientConfig.privateKey(values, env));
+        }
+        DeviceKey key = DeviceKeyStore.loadOrCreate(configDir);
+        values.put("privatekey", key.privateKey());
+        return key;
+    }
+
+    /**
+     * Keeps the comment with the public key accurate. It is only added for a generated key; a file with a key of
+     * the operator is left alone unless it already has the comment. The tunnel does not depend on it, so a file
+     * that cannot be written, such as a read-only mount, only causes a warning.
+     */
+    private static void updatePublicKeyComment(
+        Path configFile,
+        String content,
+        DeviceKey key,
+        boolean generated,
+        List<String> warnings
+    ) {
+        try {
+            String original = decode(configFile, readBytes(configFile));
+            String updated = PublicKeyComment.update(original, key == null ? null : key.publicKey(), generated);
+            if (updated.equals(original)) {
+                return;
+            }
+            // Moving a new file into place would also replace a write-protected one.
+            if (!Files.isWritable(configFile)) {
+                throw new AccessDeniedException(CONFIG_FILE_NAME);
+            }
+            // The comment must never change what the file means, nor undo an edit made in the meantime.
+            if (!withoutByteOrderMark(original).equals(content)
+                || !StrictIniParser.parse(withoutByteOrderMark(updated), CONFIG_FILE_NAME)
+                    .equals(StrictIniParser.parse(content, CONFIG_FILE_NAME))) {
+                throw new IOException("the file changed in the meantime");
+            }
+            write(configFile, updated, true, permissionsOf(configFile));
+        } catch (IOException | ConfigIssueException | SecurityException e) {
+            warnings.add("Could not update the public key comment in " + CONFIG_FILE_NAME
+                + " (" + e.getClass().getSimpleName() + "); it may be missing or out of date");
+        }
+    }
+
+    /** Assembles outer file, optional {@code WGConfig} and environment overrides, still without validation. */
+    private List<Section> assembleSections(Path configDir, String content) throws IOException, ConfigIssueException {
         List<Section> sections = StrictIniParser.parse(content, CONFIG_FILE_NAME);
         Map<String, String> overrides = collectActiveOverrides();
 
@@ -186,7 +295,7 @@ public final class WireProxyConfigManager {
             TUNNEL_OVERRIDES,
             Set.of(StrictIniParser.TCP_CLIENT_TUNNEL, StrictIniParser.UDP_PROXY_TUNNEL)
         );
-        return ClientConfig.from(sections, env);
+        return sections;
     }
 
     /**
@@ -231,10 +340,6 @@ public final class WireProxyConfigManager {
         return section.name().equals(StrictIniParser.INTERFACE) || section.name().equals(StrictIniParser.PEER);
     }
 
-    private static ResolutionResult unconfiguredResult(Path configFile, boolean createdDefault, String reason) {
-        return new ResolutionResult(false, configFile, null, false, createdDefault, reason, List.of(), Set.of(), false);
-    }
-
     private static Path resolveConfinedWgConfig(Path configDir, String wgConfigValue)
         throws IOException, ConfigIssueException {
         Path rawPath = Path.of(wgConfigValue);
@@ -272,18 +377,39 @@ public final class WireProxyConfigManager {
 
     /** Reads a config file without following a symlink swapped in after the earlier path checks. */
     static String readConfig(Path file) throws IOException {
+        return withoutByteOrderMark(decode(file, readBytes(file)));
+    }
+
+    private static byte[] readBytes(Path file) throws IOException {
         try (InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            String content = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(in.readAllBytes())).toString();
-            // Windows editors may prepend a byte order mark, which wireproxy accepts too.
-            return content.startsWith("\uFEFF") ? content.substring(1) : content;
+            return in.readAllBytes();
+        }
+    }
+
+    /** Windows editors may prepend a byte order mark, which wireproxy accepts too. */
+    private static String withoutByteOrderMark(String content) {
+        return content.startsWith("\uFEFF") ? content.substring(1) : content;
+    }
+
+    private static String decode(Path file, byte[] bytes) throws IOException {
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
         } catch (CharacterCodingException e) {
             throw new IOException(file.getFileName() + " is not valid UTF-8 text", e);
         }
     }
 
-    private static void rejectSymlink(Path path, String description) throws IOException {
+    static void rejectSymlink(Path path, String description) throws IOException {
         if (Files.isSymbolicLink(path)) {
             throw new IOException("Refusing to use symbolic link for " + description + ": " + path.toAbsolutePath());
+        }
+    }
+
+    private static Set<PosixFilePermission> permissionsOf(Path file) throws IOException {
+        try {
+            return Files.getPosixFilePermissions(file, LinkOption.NOFOLLOW_LINKS);
+        } catch (UnsupportedOperationException e) {
+            return null;
         }
     }
 
@@ -291,14 +417,37 @@ public final class WireProxyConfigManager {
      * Atomically writes {@code content} so that it is never readable by other users: on POSIX file systems
      * {@link Files#createTempFile} creates the file as {@code 0600} before any secret is written to it.
      */
-    private static void writePrivateFile(Path target, String content) throws IOException {
+    static void writePrivateFile(Path target, String content) throws IOException {
+        write(target, content, true, null);
+    }
+
+    /** Like {@link #writePrivateFile}, but fails if {@code target} exists, and the content survives a power loss. */
+    static void createPrivateFile(Path target, String content) throws IOException {
+        write(target, content, false, null);
+    }
+
+    /** @param permissions POSIX permissions instead of {@code 0600}, or {@code null} */
+    private static void write(Path target, String content, boolean replace, Set<PosixFilePermission> permissions)
+        throws IOException {
         rejectSymlink(target, target.getFileName().toString());
         Path temp = Files.createTempFile(target.getParent(), ".wireproxy-", ".tmp");
         try {
-            try (OutputStream out = Files.newOutputStream(temp, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                out.write(content.getBytes(StandardCharsets.UTF_8));
+            try (FileChannel out = FileChannel.open(temp, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                ByteBuffer bytes = ByteBuffer.wrap(content.getBytes(StandardCharsets.UTF_8));
+                while (bytes.hasRemaining()) {
+                    out.write(bytes);
+                }
+                out.force(true);
+            }
+            if (permissions != null) {
+                Files.setPosixFilePermissions(temp, permissions);
             }
             rejectSymlink(target, target.getFileName().toString());
+            if (!replace) {
+                // An atomic move would replace a file that exists.
+                Files.move(temp, target);
+                return;
+            }
             try {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException e) {
@@ -337,26 +486,27 @@ public final class WireProxyConfigManager {
             # NEVER commit real private keys or preshared keys to version control!
 
             [Interface]
-            PrivateKey = REPLACE_WITH_YOUR_PRIVATE_KEY
-            Address = 10.66.66.2/32
-            # MTU = 1420
+            # The private key is generated on the first start and kept in wireguard.key. Back that file up.
+            # To use a key of your own instead, add: PrivateKey = <your key>
+            Address = 10.10.0.2/32
+            MTU = 1420
 
             [Peer]
             PublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY
             # PresharedKey = OPTIONAL_PRESHARED_KEY
             Endpoint = wg.example.com:51820
-            AllowedIPs = 10.66.66.0/24
+            AllowedIPs = 10.10.0.1/32
             PersistentKeepalive = 25
 
             # Optional: Outbound TCP client tunnel (numeric loopback bind only -> remote WireGuard peer)
             # [TCPClientTunnel]
             # BindAddress = 127.0.0.1:25566
-            # Target = 10.66.66.1:25565
+            # Target = 10.10.0.1:25565
 
             # Optional: Outbound UDP proxy tunnel (numeric loopback bind only -> remote WireGuard peer)
             # [UDPProxyTunnel]
             # BindAddress = 127.0.0.1:24454
-            # Target = 10.66.66.1:24454
+            # Target = 10.10.0.1:24454
             # InactivityTimeout = 60
             """;
     }

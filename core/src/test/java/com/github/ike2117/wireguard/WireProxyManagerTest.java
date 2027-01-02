@@ -37,13 +37,13 @@ class WireProxyManagerTest {
     private static final String VALID_CONF = """
         [Interface]
         PrivateKey = %s
-        Address = 10.66.66.2/32
+        Address = 10.10.0.2/32
 
         [Peer]
         PublicKey = %s
         PresharedKey = %s
         Endpoint = 198.51.100.1:51820
-        AllowedIPs = 10.66.66.0/24
+        AllowedIPs = 10.10.0.1/32
         """.formatted(PRIV_KEY, PEER_PUB, PSK_KEY);
 
     @TempDir
@@ -90,7 +90,7 @@ class WireProxyManagerTest {
     }
 
     @Test
-    void placeholderConfigHaltsGracefullyWithoutCrashing() {
+    void placeholderConfigHaltsGracefullyWithoutCrashing() throws Exception {
         RecordingLogger logger = new RecordingLogger();
         try (WireProxyManager manager = new WireProxyManager(
             platform(tempDir, logger),
@@ -107,6 +107,19 @@ class WireProxyManagerTest {
             assertTrue(Files.exists(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME)));
             assertTrue(logger.warns.stream().anyMatch(w -> w.contains("not configured")));
             assertTrue(logger.errors.isEmpty());
+
+            String privateKey = Files.readString(tempDir.resolve(WireProxyConfigManager.PRIVATE_KEY_FILE_NAME)).strip();
+            String publicKey = Files.readString(tempDir.resolve("wireguard.pub")).strip();
+            assertEquals(publicKey, manager.status().publicKey());
+            assertTrue(logger.infos.stream().anyMatch(i -> i.contains("Generated a WireGuard key pair")));
+            assertTrue(logger.infos.stream().anyMatch(i -> i.contains("public key") && i.contains(publicKey)));
+            assertTrue(logger.warns.stream().anyMatch(w -> w.contains("Next steps") && w.contains(publicKey)));
+
+            logger.infos.clear();
+            manager.reload();
+            assertEquals(publicKey, manager.status().publicKey());
+            assertFalse(logger.infos.stream().anyMatch(i -> i.contains("Generated")));
+            assertFalse((logger.infos + "" + logger.warns + manager.status()).contains(privateKey));
         }
     }
 
@@ -310,6 +323,22 @@ class WireProxyManagerTest {
             Duration.ofSeconds(60),
             grace
         );
+    }
+
+    @Test
+    void redactsGeneratedKeyInProcessOutput() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        RecordingLogger logger = new RecordingLogger();
+        String script = "#!/bin/sh\necho \"value $(cat '" + tempDir.resolve("wireguard.key") + "') end\"\nexec sleep 30\n";
+        try (WireProxyManager manager = scriptManager(script, logger, Map.of(), Duration.ofSeconds(2))) {
+            Files.writeString(
+                tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME),
+                VALID_CONF.replace("PrivateKey = " + PRIV_KEY + "\n", "")
+            );
+            manager.start();
+            waitUntil(() -> logger.infos.stream().anyMatch(i -> i.startsWith("[WireProxy] value")), 3000);
+            assertTrue(logger.infos.contains("[WireProxy] value [REDACTED] end"), logger.infos.toString());
+        }
     }
 
     @Test

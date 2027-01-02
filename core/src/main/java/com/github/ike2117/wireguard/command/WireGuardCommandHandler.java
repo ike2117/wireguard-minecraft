@@ -117,6 +117,9 @@ public final class WireGuardCommandHandler implements AutoCloseable {
         if (s.configPath() != null) {
             sb.append(", config=").append(s.configPath());
         }
+        if (s.publicKey() != null) {
+            sb.append(", publicKey=").append(s.publicKey());
+        }
         if (s.lastExitCode() != null) {
             sb.append(", lastExit=").append(s.lastExitCode());
         }

@@ -46,7 +46,25 @@ On Forge and NeoForge, physical-side detection fails closed: the mod stays disab
 
 ## Configuration (`wireproxy.conf`)
 
-On first boot, an outbound-only default `wireproxy.conf` is generated in the platform config directory. If placeholder keys, missing/example endpoints, disallowed sections, or non-loopback binds are detected, the wrapper logs a clear warning and **halts tunnel startup gracefully without crashing the server**.
+On first boot, an outbound-only default `wireproxy.conf` and a [key pair](#keys) are generated in the platform config directory. If placeholder keys, missing/example endpoints, disallowed sections, or non-loopback binds are detected, the wrapper logs a clear warning and **halts tunnel startup gracefully without crashing the server**.
+
+### Keys
+
+You do not need `wireguard-tools`. If no private key is configured, the mod generates a key pair on the first start:
+
+1. Start the server once. The tunnel halts, because it does not know the proxy yet.
+2. Copy the public key to the proxy, as `PublicKey` of the `[Peer]` for this server. You find it in the log, in `/wireguard status`, in `wireguard.pub`, and as a comment below `[Interface]` in `wireproxy.conf`.
+3. Enter the `PublicKey` of the proxy and its `Endpoint` under `[Peer]` in `wireproxy.conf`, and run `/wireguard reload`.
+
+The private key is stored in `wireguard.key` next to `wireproxy.conf`, readable only by the server's user (`0600`). It is a file of its own so that the mod never has to write a secret into a file you edit, and so that the key survives if you replace `wireproxy.conf`. **Back it up, and never share it.** The mod does not print it.
+
+- **Your own key always wins.** A key is only generated if `PrivateKey` is missing, empty, or still the `REPLACE_WITH_YOUR_PRIVATE_KEY` of older default files. A key in `wireproxy.conf`, in the `WGConfig` file, in `WG_PRIVATE_KEY`, or behind a `$VAR` is used as it is. If it is invalid, or the variable is not set, the tunnel halts. An empty `WG_PRIVATE_KEY` counts as not set.
+- **A key is never replaced silently.** `wireguard.pub` records the public key used last. If the private key is lost, damaged, or no longer matches this record, the tunnel halts and the log explains how to continue. To get a new key on purpose, delete both `wireguard.key` and `wireguard.pub`, and give the new public key to the proxy. Deleting the whole directory therefore also gives you a new key.
+- **Import:** save the output of `wg genkey` as `wireguard.key`, and delete `wireguard.pub` if it belongs to another key.
+- **The comment** `# Your public key (give this to the proxy): ...` is the only thing the mod ever changes in an existing `wireproxy.conf`. It is brought up to date at every start and reload, and shows `(unknown)` if there is no usable key. The mod adds it only for a generated key. If the config has syntax errors, the file is left alone.
+- Generating a key needs X25519, which every full Java 17 runtime has. On a stripped-down runtime without it, set `PrivateKey` yourself.
+
+### Sections
 
 Allowed sections: `[Interface]`, `[Peer]`, `[TCPClientTunnel]`, `[UDPProxyTunnel]`, `[TCPServerTunnel]`, and `[UDPServerTunnel]`. All but `[Interface]` may be repeated.
 - `[Interface]` accepts `PrivateKey`, `Address`, `DNS`, and `MTU` (`576–65535`). `ListenPort` (WireGuard always uses an ephemeral UDP port) and shell hooks (`PreUp`, `PostUp`, `PreDown`, `PostDown`) are rejected.
@@ -59,26 +77,26 @@ Allowed sections: `[Interface]`, `[Peer]`, `[TCPClientTunnel]`, `[UDPProxyTunnel
 
 ```ini
 [Interface]
-PrivateKey = REPLACE_WITH_YOUR_PRIVATE_KEY
-Address = 10.66.66.2/32
-# MTU = 1420
+# No PrivateKey: the mod generates one, see "Keys" above
+Address = 10.10.0.2/32
+MTU = 1420
 
 [Peer]
 PublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY
 # PresharedKey = OPTIONAL_PRESHARED_KEY
 Endpoint = wg.example.com:51820
-AllowedIPs = 10.66.66.0/24
+AllowedIPs = 10.10.0.1/32
 PersistentKeepalive = 25
 
 # Optional: Outbound TCP client tunnel (numeric loopback bind only -> remote WireGuard peer)
 # [TCPClientTunnel]
 # BindAddress = 127.0.0.1:25566
-# Target = 10.66.66.1:25565
+# Target = 10.10.0.1:25565
 
 # Optional: Outbound UDP proxy tunnel (numeric loopback bind only -> remote WireGuard peer)
 # [UDPProxyTunnel]
 # BindAddress = 127.0.0.1:24454
-# Target = 10.66.66.1:24454
+# Target = 10.10.0.1:24454
 # InactivityTimeout = 60
 ```
 
@@ -116,9 +134,10 @@ InactivityTimeout = 60
 
 [mc-proxy](https://github.com/ike2117/mc-proxy) runs on a VPS and connects to this server through WireGuard. Follow its [deployment guide](https://github.com/ike2117/mc-proxy/blob/main/docs/DEPLOYMENT.md), but use this instead of `wg-quick` on the backend. The config of mc-proxy and of WireGuard on the VPS stays as described there.
 
+Skip the key generation of the guide for the backend: start the server once, and use the public key from the log or `wireproxy.conf` as the backend's `PublicKey` on the VPS (see [Keys](#keys)). If you already have a backend key, set it as `PrivateKey` below `[Interface]`.
+
 ```ini
 [Interface]
-PrivateKey = <BACKEND_PRIVATE_KEY>
 Address = 10.10.0.2/32
 MTU = 1420
 
@@ -173,7 +192,7 @@ Any of the following environment variables override the corresponding values in 
 
 | Environment Variable | Target Section / Option |
 | --- | --- |
-| `WG_PRIVATE_KEY` | `[Interface]` `PrivateKey` |
+| `WG_PRIVATE_KEY` | `[Interface]` `PrivateKey` (turns off [key generation](#keys)) |
 | `WG_ADDRESS` | `[Interface]` `Address` |
 | `WG_MTU` | `[Interface]` `MTU` (`576–65535`) |
 | `WG_PEER_PUBLIC_KEY` | `[Peer]` `PublicKey` |
@@ -194,7 +213,7 @@ Proxy commands take precedence over backend ones. For players holding `wireguard
 
 For players without the permission, `/wireguard` and `/wg` are still forwarded to the backend when executed. Tab completion is different: Velocity builds from before [May 2024](https://github.com/PaperMC/Velocity/commit/42d42883341c240b4ecf059707429c8aaa8d17cf) can consume completion requests for any alias registered on the proxy regardless of permission, so these players may lose backend argument completion for `/wg`.
 
-- `/wireguard status` (alias `/wg status`) — live state (`RUNNING` explicitly indicates the `wireproxy` process is running, not a verified WireGuard handshake), PID, uptime, restart count, binary/config path, and last exit code/detail (never prints keys).
+- `/wireguard status` (alias `/wg status`) — live state (`RUNNING` explicitly indicates the `wireproxy` process is running, not a verified WireGuard handshake), PID, uptime, restart count, binary/config path, the public key of this server, and last exit code/detail (never prints private or preshared keys).
 - `/wireguard start` — start `wireproxy` if stopped/unconfigured (gracefully validates config).
 - `/wireguard stop` — cleanly stop `wireproxy` without triggering watchdog auto-restart.
 - `/wireguard restart` — cleanly stop and restart `wireproxy`.
@@ -239,7 +258,7 @@ Never commit WireGuard private keys, preshared keys, or live configs (`*.conf`, 
 
 The wrapper trusts the OS user that runs the Minecraft server, and everything that user (including any other plugin or mod in the same JVM) can write. The checks below catch mistakes and links planted by *other* users, not a hostile process running as the same user:
 
-- `wireproxy.conf`, a referenced `WGConfig`, the runtime snapshot, and the extracted binary must not be symbolic links. Config files are also opened with no-follow semantics, so a link swapped in after the check is refused. Snapshots are written to a new `0600` file and moved into place, never written through an existing path.
+- `wireproxy.conf`, a referenced `WGConfig`, `wireguard.key`, `wireguard.pub`, the runtime snapshot, and the extracted binary must not be symbolic links. Config files are also opened with no-follow semantics, so a link swapped in after the check is refused. Snapshots are written to a new `0600` file and moved into place, never written through an existing path.
 - No-follow only covers the last path component. The config directory and its parents may be symbolic links, and must not be writable by untrusted users.
 - The snapshot and binary are verified right before each launch, but `wireproxy` is started by path. A process with the same user's privileges could still replace a file between verification and launch.
 - `WIREPROXY_BIN` is trusted as configured: it is **not** checksum-verified. The path itself must not be a symbolic link (set it to the output of `readlink -f`, e.g. for Homebrew or Nix installs); symbolic links in parent directories are followed.
