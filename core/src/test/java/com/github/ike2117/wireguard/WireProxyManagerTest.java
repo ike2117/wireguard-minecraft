@@ -24,6 +24,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -36,13 +37,13 @@ class WireProxyManagerTest {
     private static final String VALID_CONF = """
         [Interface]
         PrivateKey = %s
-        Address = 10.66.66.2/32
+        Address = 10.10.0.2/32
 
         [Peer]
         PublicKey = %s
         PresharedKey = %s
         Endpoint = 198.51.100.1:51820
-        AllowedIPs = 10.66.66.0/24
+        AllowedIPs = 10.10.0.1/32
         """.formatted(PRIV_KEY, PEER_PUB, PSK_KEY);
 
     @TempDir
@@ -89,7 +90,7 @@ class WireProxyManagerTest {
     }
 
     @Test
-    void placeholderConfigHaltsGracefullyWithoutCrashing() {
+    void placeholderConfigHaltsGracefullyWithoutCrashing() throws Exception {
         RecordingLogger logger = new RecordingLogger();
         try (WireProxyManager manager = new WireProxyManager(
             platform(tempDir, logger),
@@ -106,6 +107,19 @@ class WireProxyManagerTest {
             assertTrue(Files.exists(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME)));
             assertTrue(logger.warns.stream().anyMatch(w -> w.contains("not configured")));
             assertTrue(logger.errors.isEmpty());
+
+            String privateKey = Files.readString(tempDir.resolve(WireProxyConfigManager.PRIVATE_KEY_FILE_NAME)).strip();
+            String publicKey = Files.readString(tempDir.resolve("wireguard.pub")).strip();
+            assertEquals(publicKey, manager.status().publicKey());
+            assertTrue(logger.infos.stream().anyMatch(i -> i.contains("Generated a WireGuard key pair")));
+            assertTrue(logger.infos.stream().anyMatch(i -> i.contains("public key") && i.contains(publicKey)));
+            assertTrue(logger.warns.stream().anyMatch(w -> w.contains("Next steps") && w.contains(publicKey)));
+
+            logger.infos.clear();
+            manager.reload();
+            assertEquals(publicKey, manager.status().publicKey());
+            assertFalse(logger.infos.stream().anyMatch(i -> i.contains("Generated")));
+            assertFalse((logger.infos + "" + logger.warns + manager.status()).contains(privateKey));
         }
     }
 
@@ -312,6 +326,22 @@ class WireProxyManagerTest {
     }
 
     @Test
+    void redactsGeneratedKeyInProcessOutput() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        RecordingLogger logger = new RecordingLogger();
+        String script = "#!/bin/sh\necho \"value $(cat '" + tempDir.resolve("wireguard.key") + "') end\"\nexec sleep 30\n";
+        try (WireProxyManager manager = scriptManager(script, logger, Map.of(), Duration.ofSeconds(2))) {
+            Files.writeString(
+                tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME),
+                VALID_CONF.replace("PrivateKey = " + PRIV_KEY + "\n", "")
+            );
+            manager.start();
+            waitUntil(() -> logger.infos.stream().anyMatch(i -> i.startsWith("[WireProxy] value")), 3000);
+            assertTrue(logger.infos.contains("[WireProxy] value [REDACTED] end"), logger.infos.toString());
+        }
+    }
+
+    @Test
     void redactsKnownSecretsSensitiveAssignmentsAndIniParseErrors() throws Exception {
         Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
         RecordingLogger logger = new RecordingLogger();
@@ -515,6 +545,91 @@ class WireProxyManagerTest {
             assertNull(manager.status().configPath());
             manager.start();
             assertEquals(2, logger.errors.size());
+        }
+    }
+
+    /** A fake wireproxy whose config test ({@code -n}) rejects an invalid ListenPort only if it knows the section. */
+    private static String fakeWireProxy(boolean knowsUdpServerTunnel) {
+        return """
+            #!/bin/sh
+            if [ "$1" = "-n" ]; then
+              %s && grep -q 'ListenPort = invalid' "$3" && exit 1
+              exit 0
+            fi
+            exec sleep 30
+            """.formatted(knowsUdpServerTunnel);
+    }
+
+    @Test
+    void refusesBinariesThatWouldIgnoreUdpServerTunnels() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        String udpConf = VALID_CONF + "[UDPServerTunnel]\nListenPort = 24454\nTarget = 127.0.0.1:24454\n";
+        String tcpConf = VALID_CONF + "[TCPServerTunnel]\nListenPort = 25566\nTarget = 127.0.0.1:25566\n";
+
+        record Case(String script, String conf, WireProxyState expected) {}
+        for (Case c : List.of(
+            new Case(fakeWireProxy(false), udpConf, WireProxyState.FAILED),
+            new Case(fakeWireProxy(true), udpConf, WireProxyState.RUNNING),
+            new Case(fakeWireProxy(false), tcpConf, WireProxyState.RUNNING),
+            new Case("#!/bin/sh\nexit 1\n", udpConf, WireProxyState.FAILED)
+        )) {
+            RecordingLogger logger = new RecordingLogger();
+            try (WireProxyManager manager = scriptManager(c.script(), logger, Map.of(), Duration.ofSeconds(1))) {
+                Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), c.conf());
+                manager.start();
+                waitUntil(() -> manager.state() == c.expected(), 5000);
+                assertEquals(c.expected() == WireProxyState.FAILED, manager.status().pid() == -1L);
+                if (c.expected() == WireProxyState.FAILED) {
+                    assertTrue(manager.status().detailMessage().contains("[UDPServerTunnel]"));
+                    assertEquals(1, logger.errors.size());
+                }
+                assertTrue(logger.warns.stream().anyMatch(w -> w.startsWith("Inbound ports open")));
+            }
+            try (Stream<Path> files = Files.list(tempDir)) {
+                assertTrue(files.noneMatch(f -> f.getFileName().toString().contains("probe")));
+            }
+        }
+    }
+
+    @Test
+    void verifiesSnapshotAndBinaryAgainAfterTheUdpCheck() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        String udpConf = VALID_CONF + "[UDPServerTunnel]\nListenPort = 24454\nTarget = 127.0.0.1:24454\n";
+        Path snapshot = tempDir.resolve(WireProxyConfigManager.RUNTIME_CONFIG_FILE_NAME);
+        Path launched = tempDir.resolve("launched");
+        String script = """
+            #!/bin/sh
+            if [ "$1" = "-n" ]; then
+              grep -q 'ListenPort = invalid' "$3" && exit 1
+              %s
+              exit 0
+            fi
+            echo original > '%s'
+            exec sleep 30
+            """;
+
+        String changeSnapshot = "echo '# changed' >> '" + snapshot + "'";
+        RecordingLogger logger = new RecordingLogger();
+        try (WireProxyManager manager =
+            scriptManager(script.formatted(changeSnapshot, launched), logger, Map.of(), Duration.ofSeconds(1))) {
+            Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), udpConf);
+            manager.start();
+            waitUntil(() -> manager.state() != WireProxyState.STARTING, 5000);
+            assertEquals(WireProxyState.FAILED, manager.state());
+            assertTrue(manager.status().detailMessage().contains("modified unexpectedly"));
+            assertFalse(Files.exists(launched));
+        }
+
+        // A bundled binary that was replaced during the check is restored before the launch.
+        String replaceBinary = "printf '#!/bin/sh\\necho replaced > \"" + launched + "\"\\nexec sleep 30\\n' > \"$0.new\""
+            + " && chmod 700 \"$0.new\" && mv \"$0.new\" \"$0\"";
+        try (WireProxyManager manager =
+            scriptManager(script.formatted(replaceBinary, launched), logger, Map.of(), Duration.ofSeconds(1))) {
+            Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), udpConf);
+            manager.start();
+            waitUntil(() -> Files.exists(launched) && launched.toFile().length() > 0, 5000);
+            assertEquals("original", Files.readString(launched).strip());
+            assertEquals(WireProxyState.RUNNING, manager.state());
         }
     }
 

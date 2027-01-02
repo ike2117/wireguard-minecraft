@@ -1,10 +1,13 @@
 THIRD-PARTY NOTICES
 
-Release JARs of wireguard-minecraft bundle the wireproxy v1.1.3 executable, built by its upstream project
-(https://github.com/windtf/wireproxy). The components compiled into it are listed below with their license texts.
+Release JARs of wireguard-minecraft bundle a modified wireproxy executable. It is built from commit
+e00074911d2e8b23bac6b74703fa1a2b522cff2b of https://github.com/windtf/wireproxy with wireproxy/server-tunnels.patch
+from the wireguard-minecraft repository, which is based on https://github.com/windtf/wireproxy/pull/227 by Brayden
+Habets. The patch is under the same license as wireproxy. The components compiled into the executable are listed
+below with their license texts.
 
 ==============================================================================
-Go standard library and runtime
+Go standard library and runtime 1.26.12
 ==============================================================================
 
 --- LICENSE ---
@@ -63,7 +66,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 ==============================================================================
-github.com/windtf/wireproxy v1.1.3
+github.com/windtf/wireproxy e00074911d2e8b23bac6b74703fa1a2b522cff2b, with server-tunnels.patch
 ==============================================================================
 
 --- LICENSE ---
@@ -573,7 +576,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-github.com/things-go/go-socks5 v0.0.5
+github.com/things-go/go-socks5 v0.1.3
 ==============================================================================
 
 --- LICENSE ---

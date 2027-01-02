@@ -22,19 +22,23 @@ final class StrictIniParser {
     static final String PEER = "peer";
     static final String TCP_CLIENT_TUNNEL = "tcpclienttunnel";
     static final String UDP_PROXY_TUNNEL = "udpproxytunnel";
+    static final String TCP_SERVER_TUNNEL = "tcpservertunnel";
+    static final String UDP_SERVER_TUNNEL = "udpservertunnel";
 
-    /** Directives of wireproxy v1.1.3 that are allowed per section in client-only mode. */
+    /** Directives of wireproxy that are allowed per section. */
     private static final Map<String, Set<String>> SCHEMA = Map.of(
         TOP_LEVEL, Set.of("wgconfig"),
         INTERFACE, Set.of("privatekey", "address", "dns", "mtu"),
         PEER, Set.of("publickey", "presharedkey", "endpoint", "allowedips", "persistentkeepalive"),
         TCP_CLIENT_TUNNEL, Set.of("bindaddress", "target"),
-        UDP_PROXY_TUNNEL, Set.of("bindaddress", "target", "inactivitytimeout")
+        UDP_PROXY_TUNNEL, Set.of("bindaddress", "target", "inactivitytimeout"),
+        TCP_SERVER_TUNNEL, Set.of("listenport", "target"),
+        UDP_SERVER_TUNNEL, Set.of("listenport", "target", "inactivitytimeout")
     );
     private static final Set<String> SHELL_HOOKS = Set.of("preup", "postup", "predown", "postdown");
     /** Unsupported sections that are safe to name in an error. */
     private static final Set<String> KNOWN_FORBIDDEN_SECTIONS = Set.of(
-        "tcpservertunnel", "udpservertunnel", "socks5", "http", "sni", "stdiotunnel", "resolve"
+        "socks5", "http", "sni", "stdiotunnel", "resolve"
     );
 
     private static final Pattern SECTION_HEADER = Pattern.compile("\\[([A-Za-z0-9]+)][ \\t]*(?:[#;].*)?", Pattern.DOTALL);
@@ -92,8 +96,8 @@ final class StrictIniParser {
             throw issue(
                 number,
                 "has a section " + (KNOWN_FORBIDDEN_SECTIONS.contains(name) ? "[" + name + "] " : "")
-                    + "that is not allowed in client-only mode "
-                    + "(allowed: [Interface], [Peer], [TCPClientTunnel], [UDPProxyTunnel])"
+                    + "that is not allowed (allowed: [Interface], "
+                    + "[Peer], [TCPClientTunnel], [UDPProxyTunnel], [TCPServerTunnel], [UDPServerTunnel])"
             );
         }
         return name;
@@ -112,8 +116,9 @@ final class StrictIniParser {
             throw issue(number, "has an invalid directive name (quotes, spaces and non-ASCII characters are not allowed)");
         }
         String key = name.toLowerCase(Locale.ROOT);
-        if (key.equals("listenport")) {
-            throw issue(number, "sets ListenPort, which is not allowed in client-only mode (an ephemeral UDP port is used)");
+        if (key.equals("listenport") && !SCHEMA.get(section.name()).contains(key)) {
+            throw issue(number, "sets ListenPort, which is only allowed in [TCPServerTunnel] and [UDPServerTunnel] "
+                + "(WireGuard itself always uses an ephemeral UDP port)");
         }
         if (SHELL_HOOKS.contains(key)) {
             throw issue(number, "sets a shell hook (PreUp/PostUp/PreDown/PostDown), which is not allowed");

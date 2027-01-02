@@ -1,7 +1,5 @@
 import java.io.File
-import java.net.URI
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 import org.gradle.jvm.tasks.Jar
@@ -13,7 +11,8 @@ plugins {
 val projectGroup = project.property("group").toString()
 val modVersion = project.property("mod_version").toString()
 val targetJavaVersion = project.property("target_java_version").toString().toInt()
-val wireproxyVersion = (project.findProperty("wireproxyVersion")?.toString() ?: "1.1.3").removePrefix("v")
+val wireproxyCommit = project.property("wireproxy_commit").toString()
+val wireproxyGoVersion = project.property("wireproxy_go_version").toString()
 val bundleWireProxy = project.findProperty("bundleWireProxy")?.toString()?.toBoolean() ?: false
 
 allprojects {
@@ -48,109 +47,155 @@ subprojects {
     }
 }
 
-val wireproxyDownloadDir = layout.buildDirectory.dir("wireproxy-downloads/$wireproxyVersion")
 val wireproxyResourcesDir = layout.buildDirectory.dir("wireproxy-resources")
+val wireproxyPatch = layout.projectDirectory.file("wireproxy/server-tunnels.patch")
 
 data class WireProxyTarget(
-    val platformDir: String,
-    val archiveName: String,
+    val os: String,
+    val arch: String,
     val binaryName: String,
-)
+) {
+    val resourcePath get() = "bin/$os-$arch/$binaryName"
+}
 
 val wireproxyTargets = listOf(
-    WireProxyTarget("linux-amd64", "wireproxy_linux_amd64.tar.gz", "wireproxy"),
-    WireProxyTarget("linux-arm64", "wireproxy_linux_arm64.tar.gz", "wireproxy"),
-    WireProxyTarget("windows-amd64", "wireproxy_windows_amd64.tar.gz", "wireproxy.exe"),
+    WireProxyTarget("linux", "amd64", "wireproxy"),
+    WireProxyTarget("linux", "arm64", "wireproxy"),
+    WireProxyTarget("windows", "amd64", "wireproxy.exe"),
 )
 
-fun sha256Hex(file: File): String {
+fun sha256Hex(input: InputStream): String {
     val digest = MessageDigest.getInstance("SHA-256")
-    file.inputStream().use { input ->
-        val buf = ByteArray(8192)
-        while (true) {
-            val n = input.read(buf)
-            if (n == -1) break
-            digest.update(buf, 0, n)
-        }
+    val buf = ByteArray(8192)
+    while (true) {
+        val n = input.read(buf)
+        if (n == -1) break
+        digest.update(buf, 0, n)
     }
     return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
-fun downloadFile(url: String, dest: File) {
-    dest.parentFile.mkdirs()
-    val conn = URI(url).toURL().openConnection()
-    conn.connectTimeout = 30_000
-    conn.readTimeout = 60_000
-    conn.setRequestProperty("User-Agent", "wireguard-minecraft-gradle")
-    // Download beside the target so an interrupted transfer is never mistaken for a cached file.
-    val partial = File(dest.parentFile, "${dest.name}.part")
-    conn.getInputStream().use { input ->
-        partial.outputStream().use { output ->
-            input.copyTo(output)
-        }
+/** Starts a build tool whose result does not depend on the caller's Go or Git environment. */
+fun startTool(dir: File, log: File, env: Map<String, String>, vararg command: String): Process {
+    // Searched here because a running Gradle daemon would use the PATH it was started with.
+    val tool = System.getenv("PATH").orEmpty().split(File.pathSeparator)
+        .flatMap { listOf(File(it, command[0]), File(it, "${command[0]}.exe")) }
+        .firstOrNull { it.isFile && it.canExecute() }
+        ?: throw GradleException("'${command[0]}' not found. Building wireproxy needs Git and Go 1.21 or newer on the PATH.")
+    val builder = ProcessBuilder(tool.absolutePath, *command.drop(1).toTypedArray())
+        .directory(dir).redirectErrorStream(true).redirectOutput(log)
+    builder.environment().keys.removeIf {
+        it in setOf(
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GOPRIVATE", "GONOSUMDB", "GONOSUMCHECK", "GOINSECURE",
+            "GOOS", "GOARCH", "GOAMD64", "GOARM64", "GOEXPERIMENT",
+        )
     }
-    Files.move(partial.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    builder.environment().putAll(env)
+    return builder.start()
 }
 
-val fetchWireProxyBinaries = tasks.register("fetchWireProxyBinaries") {
-    group = "build"
-    description = "Downloads official wireproxy v$wireproxyVersion release archives, verifies checksums, and stages /bin/<os>-<arch>/ resources."
-    inputs.property("wireproxyVersion", wireproxyVersion)
-    outputs.dir(wireproxyResourcesDir)
+fun finishTool(process: Process, log: File, what: String) {
+    if (process.waitFor() != 0) {
+        throw GradleException("$what failed:\n${log.readText()}")
+    }
+}
+
+val wireproxyGoEnv = mapOf(
+    "CGO_ENABLED" to "0",
+    // Any Go since 1.21 downloads this exact toolchain if needed and checks it against sum.golang.org.
+    "GOTOOLCHAIN" to "go$wireproxyGoVersion",
+    "GOSUMDB" to "sum.golang.org",
+    "GOFLAGS" to "-mod=readonly",
+    "GOENV" to "off",
+    "GOWORK" to "off",
+)
+
+val prepareWireProxySource = tasks.register("prepareWireProxySource") {
+    description = "Checks out the pinned wireproxy commit and applies wireproxy/server-tunnels.patch."
+    val sourceDir = layout.buildDirectory.dir("wireproxy-source")
+    outputs.dir(sourceDir)
+    // Gradle does not notice files that were added to an output directory, and Go would compile them.
+    outputs.upToDateWhen { false }
 
     doLast {
-        val baseUrl = "https://github.com/windtf/wireproxy/releases/download/v$wireproxyVersion"
-        val dlDir = wireproxyDownloadDir.get().asFile
-        val outBase = wireproxyResourcesDir.get().asFile
-        dlDir.mkdirs()
-        outBase.mkdirs()
-
-        val checksumsFile = File(dlDir, "checksums.txt")
-        if (!checksumsFile.exists()) {
-            logger.lifecycle("Downloading wireproxy v$wireproxyVersion checksums.txt...")
-            downloadFile("$baseUrl/checksums.txt", checksumsFile)
+        require(Regex("[0-9a-f]{40}").matches(wireproxyCommit)) { "wireproxyCommit must be a full commit hash" }
+        val dir = sourceDir.get().asFile
+        val log = temporaryDir.resolve("git.log")
+        fun git(vararg args: String): String {
+            finishTool(startTool(dir, log, emptyMap(), "git", *args), log, "git ${args.first()}")
+            return log.readText().trim()
         }
+        delete(dir) // Unlike deleteRecursively(), this does not follow symbolic links.
+        dir.mkdirs()
+        git("init", "--quiet")
+        git("config", "core.autocrlf", "false")
+        // Git checks what it receives against the commit hash.
+        git("fetch", "--quiet", "--depth=1", "https://github.com/windtf/wireproxy.git", wireproxyCommit)
+        git("checkout", "--quiet", "--detach", wireproxyCommit)
+        val head = git("rev-parse", "HEAD")
+        if (head != wireproxyCommit) {
+            throw GradleException("wireproxy checkout is at $head, expected $wireproxyCommit")
+        }
+        git("apply", "--index", wireproxyPatch.asFile.absolutePath)
+    }
+}
 
-        val expectedChecksums = checksumsFile.readLines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .associate { line ->
-                val parts = line.split(Regex("\\s+"), limit = 2)
-                require(parts.size == 2) { "Malformed checksums.txt line: $line" }
-                parts[1].trim() to parts[0].trim().lowercase()
-            }
+val buildWireProxyBinaries = tasks.register("buildWireProxyBinaries") {
+    group = "build"
+    description = "Builds the patched wireproxy for all platforms and stages /bin/<os>-<arch>/ resources."
+    inputs.files(prepareWireProxySource)
+    outputs.dir(wireproxyResourcesDir)
+    outputs.upToDateWhen { false } // As above. Go's own cache keeps this fast.
 
-        for (target in wireproxyTargets) {
-            val archiveFile = File(dlDir, target.archiveName)
-            val expectedArchiveSha = expectedChecksums[target.archiveName]
-                ?: throw GradleException("Checksum missing for ${target.archiveName} in checksums.txt")
+    doLast {
+        val source = prepareWireProxySource.get().outputs.files.singleFile
+        val outBase = wireproxyResourcesDir.get().asFile
+        delete(outBase)
+        // Go checks downloads against go.sum, but not modules that it unpacked earlier.
+        for (command in listOf("download", "verify")) {
+            val log = temporaryDir.resolve("go-mod-$command.log")
+            finishTool(startTool(source, log, wireproxyGoEnv, "go", "mod", command), log, "go mod $command")
+        }
+        val builds = wireproxyTargets.map { target ->
+            val binary = outBase.resolve(target.resourcePath)
+            binary.parentFile.mkdirs()
+            val log = temporaryDir.resolve("go-${target.os}-${target.arch}.log")
+            val process = startTool(
+                source, log, wireproxyGoEnv + mapOf("GOOS" to target.os, "GOARCH" to target.arch),
+                "go", "build", "-trimpath", "-buildvcs=false",
+                "-ldflags=-s -w -X main.version=${wireproxyCommit.take(12)}+server-tunnels",
+                "-o", binary.absolutePath, "./cmd/wireproxy",
+            )
+            Triple(target, process, log)
+        }
+        for ((target, process, log) in builds) {
+            finishTool(process, log, "Building wireproxy for ${target.os}-${target.arch}")
+            val binary = outBase.resolve(target.resourcePath)
+            val sha = binary.inputStream().use { sha256Hex(it) }
+            File("$binary.sha256").writeText("$sha  ${target.binaryName}\n")
+            logger.lifecycle("Staged ${target.resourcePath} (sha256=${sha.take(12)}...)")
+        }
+    }
+}
 
-            if (!archiveFile.exists() || sha256Hex(archiveFile) != expectedArchiveSha) {
-                logger.lifecycle("Downloading ${target.archiveName} (v$wireproxyVersion)...")
-                downloadFile("$baseUrl/${target.archiveName}", archiveFile)
-                val actualArchiveSha = sha256Hex(archiveFile)
-                if (actualArchiveSha != expectedArchiveSha) {
-                    archiveFile.delete()
-                    throw GradleException(
-                        "SHA-256 mismatch for ${target.archiveName}: expected $expectedArchiveSha, got $actualArchiveSha"
-                    )
-                }
-            }
+tasks.register("testWireProxy") {
+    group = "verification"
+    description = "Runs go vet and the Go tests of the patched wireproxy."
+    inputs.files(prepareWireProxySource)
 
-            val destDir = File(outBase, "bin/${target.platformDir}")
-            destDir.mkdirs()
-            val destBinary = File(destDir, target.binaryName)
-
-            val matched = tarTree(resources.gzip(archiveFile)).matching {
-                include("**/${target.binaryName}")
-                include(target.binaryName)
-            }.files.firstOrNull()
-                ?: throw GradleException("Binary '${target.binaryName}' not found inside ${target.archiveName}")
-
-            matched.copyTo(destBinary, overwrite = true)
-            val binSha = sha256Hex(destBinary)
-            File(destDir, "${target.binaryName}.sha256").writeText("$binSha  ${target.binaryName}\n")
-            logger.lifecycle("Staged bin/${target.platformDir}/${target.binaryName} (sha256=${binSha.take(12)}...)")
+    doLast {
+        val source = prepareWireProxySource.get().outputs.files.singleFile
+        val runs = listOf(
+            Triple("go vet", emptyMap(), arrayOf("go", "vet", "./...")),
+            Triple("go vet for Windows", mapOf("GOOS" to "windows"), arrayOf("go", "vet", "./...")),
+            Triple("go test", emptyMap(), arrayOf("go", "test", "-count=1", "./...")),
+        ).mapIndexed { i, (what, env, command) ->
+            val log = temporaryDir.resolve("$i.log")
+            Triple(what, startTool(source, log, wireproxyGoEnv + env, *command), log)
+        }
+        for ((what, process, log) in runs) {
+            finishTool(process, log, what)
+            logger.lifecycle("$what passed. ${log.readText().trim()}")
         }
     }
 }
@@ -173,8 +218,10 @@ val universalJar = tasks.register<Jar>("universalJar") {
     }
 
     if (bundleWireProxy) {
-        dependsOn(fetchWireProxyBinaries)
-        from(wireproxyResourcesDir)
+        dependsOn(buildWireProxyBinaries)
+        from(wireproxyResourcesDir) {
+            include(wireproxyTargets.flatMap { listOf(it.resourcePath, "${it.resourcePath}.sha256") })
+        }
     }
 
     manifest {
@@ -212,11 +259,7 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
             "com/github/ike2117/wireguard/velocity/VelocityWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/velocity/VelocityWireGuardCommand.class",
         )
-        val bundledBinaries = listOf(
-            "bin/linux-amd64/wireproxy",
-            "bin/linux-arm64/wireproxy",
-            "bin/windows-amd64/wireproxy.exe",
-        )
+        val bundledBinaries = wireproxyTargets.map { it.resourcePath }
         if (bundleWireProxy) {
             for (bin in bundledBinaries) {
                 requiredEntries.add(bin)
@@ -231,6 +274,9 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
                 val entry = entries.nextElement()
                 val name = entry.name
                 found.add(name)
+                if (name.startsWith("bin/") && !entry.isDirectory && name !in requiredEntries) {
+                    throw GradleException("Unexpected file next to the bundled binaries in universal JAR: $name")
+                }
 
                 if (name.startsWith("net/minecraftforge/")
                     || name.startsWith("net/neoforged/")
@@ -270,20 +316,16 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
                         ?: throw GradleException("Missing bundled binary checksum sidecar in universal JAR: $bin.sha256")
                     val recordedSha = zip.getInputStream(shaEntry).bufferedReader().use { it.readText() }
                         .trim().split(Regex("\\s+"), limit = 2)[0].lowercase()
-                    val actualSha = zip.getInputStream(binEntry).use { input ->
-                        val digest = MessageDigest.getInstance("SHA-256")
-                        val buf = ByteArray(8192)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n == -1) break
-                            digest.update(buf, 0, n)
-                        }
-                        digest.digest().joinToString("") { "%02x".format(it) }
-                    }
+                    val binary = zip.getInputStream(binEntry).use { it.readBytes() }
+                    val actualSha = sha256Hex(binary.inputStream())
                     if (actualSha != recordedSha) {
                         throw GradleException(
                             "Bundled binary $bin SHA-256 mismatch inside universal JAR: expected $recordedSha, got $actualSha"
                         )
+                    }
+                    // A wireproxy without the patch would silently ignore [UDPServerTunnel].
+                    if (!String(binary, Charsets.ISO_8859_1).contains("UDPServerTunnel listening on")) {
+                        throw GradleException("Bundled binary $bin was built without wireproxy/server-tunnels.patch")
                     }
                 }
             }

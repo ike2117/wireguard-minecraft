@@ -2,6 +2,7 @@ package com.github.ike2117.wireguard;
 
 import com.github.ike2117.wireguard.binary.BinaryExtractor;
 import com.github.ike2117.wireguard.binary.HostPlatform;
+import com.github.ike2117.wireguard.binary.UdpServerTunnelProbe;
 import com.github.ike2117.wireguard.config.WireProxyConfigManager;
 import com.github.ike2117.wireguard.platform.WireGuardPlatform;
 import java.io.BufferedReader;
@@ -25,7 +26,7 @@ import java.util.regex.Pattern;
 
 /**
  * Manages the full lifecycle of the userspace {@code wireproxy} subprocess:
- * binary extraction &amp; SHA-256 verification, client-only config &amp; env var resolution into a
+ * binary extraction &amp; SHA-256 verification, config &amp; env var resolution into a
  * private {@code 0600} snapshot, asynchronous daemon stdout/stderr log forwarding with secret redaction,
  * exponential-backoff watchdog restarts (with binary and snapshot re-verification before every launch),
  * and confirmed graceful-to-forced teardown.
@@ -97,6 +98,7 @@ public final class WireProxyManager implements AutoCloseable {
         boolean temporaryConfig;
         Path snapshotPath;
         String snapshotSha256;
+        boolean usesUdpServerTunnel;
         Set<String> redactSecrets = Set.of();
     }
 
@@ -110,6 +112,7 @@ public final class WireProxyManager implements AutoCloseable {
     private volatile boolean closed;
     private volatile Path activeBinaryPath;
     private volatile Path activeConfigPath;
+    private volatile String activePublicKey;
     private volatile Integer lastExitCode;
     private volatile String detailMessage;
 
@@ -194,6 +197,7 @@ public final class WireProxyManager implements AutoCloseable {
                 uptimeSeconds,
                 activeBinaryPath,
                 activeConfigPath,
+                activePublicKey,
                 lastExitCode,
                 detailMessage
             );
@@ -231,6 +235,7 @@ public final class WireProxyManager implements AutoCloseable {
         detailMessage = null;
         activeBinaryPath = null;
         activeConfigPath = null;
+        activePublicKey = null;
         state = WireProxyState.STARTING;
 
         Path configDir = platform.configDirectory();
@@ -250,9 +255,20 @@ public final class WireProxyManager implements AutoCloseable {
         Path configFile = configDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME).toAbsolutePath();
         WireProxyConfigManager.ResolutionResult config = configManager.prepareConfig(configDir);
         activeConfigPath = config.effectiveConfigPath();
+        activePublicKey = config.publicKey();
 
         if (config.createdDefaultFile()) {
             platform.logger().info("Generated default wireproxy configuration at " + configFile);
+        }
+        if (config.createdKey()) {
+            platform.logger().info(
+                "Generated a WireGuard key pair. The private key is in "
+                    + configDir.resolve(WireProxyConfigManager.PRIVATE_KEY_FILE_NAME).toAbsolutePath()
+                    + "; keep a backup and never share it"
+            );
+        }
+        if (config.publicKey() != null) {
+            platform.logger().info("WireGuard public key of this server (give this to the proxy): " + config.publicKey());
         }
         for (String warning : config.warnings()) {
             platform.logger().warn(warning);
@@ -262,8 +278,13 @@ public final class WireProxyManager implements AutoCloseable {
             detailMessage = config.unconfiguredReason();
             state = WireProxyState.UNCONFIGURED;
             platform.logger().warn(
-                "WireGuard tunnel halted (not configured): " + detailMessage + ". Edit " + configFile
-                    + " or set WG_PRIVATE_KEY / WG_PEER_PUBLIC_KEY / WG_ENDPOINT environment variables."
+                "WireGuard tunnel halted (not configured): " + detailMessage + ". "
+                    + (config.publicKey() == null
+                        ? "Edit " + configFile + " or set WG_PRIVATE_KEY / WG_PEER_PUBLIC_KEY / WG_ENDPOINT environment"
+                            + " variables."
+                        : "Next steps: 1. On the proxy, add a [Peer] with PublicKey = " + config.publicKey()
+                            + " 2. Put the proxy's own PublicKey and Endpoint into [Peer] of " + configFile
+                            + " (or set WG_PEER_PUBLIC_KEY / WG_ENDPOINT) 3. Run /wireguard reload, or restart the server")
             );
             return;
         }
@@ -276,6 +297,7 @@ public final class WireProxyManager implements AutoCloseable {
         run.snapshotPath = config.effectiveConfigPath();
         run.snapshotSha256 = config.snapshotSha256();
         run.redactSecrets = config.redactSecrets();
+        run.usesUdpServerTunnel = config.usesUdpServerTunnel();
         run.watchdog = new Thread(
             () -> supervise(run, configDir),
             "wireguard-watchdog-" + platform.platformName()
@@ -463,11 +485,24 @@ public final class WireProxyManager implements AutoCloseable {
             Path verifiedBinary;
             try {
                 // Re-verify both binary and private config snapshot before every launch/restart.
-                verifySnapshotIntegrity(run);
                 verifiedBinary = resolveAndVerifyBinary(configDir, false);
+                if (run.usesUdpServerTunnel && !UdpServerTunnelProbe.isSupported(verifiedBinary, configDir)) {
+                    throw new IOException(
+                        "this wireproxy does not support [UDPServerTunnel] and would silently ignore it: " + verifiedBinary
+                            + ". Use the binary bundled in release JARs (unset " + ENV_WIREPROXY_BIN
+                            + "), or remove the [UDPServerTunnel] sections"
+                    );
+                }
+                if (run.usesUdpServerTunnel) {
+                    // The check above can take seconds, in which the binary may have changed.
+                    verifiedBinary = resolveAndVerifyBinary(configDir, false);
+                }
                 activeBinaryPath = verifiedBinary;
+                verifySnapshotIntegrity(run); // last, so that nothing slow comes between this and the launch
+            } catch (InterruptedException e) {
+                return; // stop() was called while the binary was checked.
             } catch (IOException | RuntimeException e) {
-                String msg = "Pre-launch integrity check failed: " + e.getMessage();
+                String msg = "Pre-launch check failed: " + e.getMessage();
                 platform.logger().error(msg, e);
                 synchronized (stateLock) {
                     if (session == run && !run.stopRequested) {

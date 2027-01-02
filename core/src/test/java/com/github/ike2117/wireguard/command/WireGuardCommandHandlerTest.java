@@ -31,7 +31,7 @@ class WireGuardCommandHandlerTest {
     private static final String VALID_CONF = """
         [Interface]
         PrivateKey = %s
-        Address = 10.66.66.2/32
+        Address = 10.10.0.2/32
 
         [Peer]
         PublicKey = cGxhaW50ZXh0X2Zha2VfcHVibGljX2tleV8zMmJhISE=
@@ -166,6 +166,8 @@ class WireGuardCommandHandlerTest {
             assertTrue(statusLine.contains("binary="));
             assertTrue(statusLine.contains("config="));
             assertFalse(statusLine.contains(SECRET_KEY));
+            String publicKey = Files.readString(tempDir.resolve("wireguard.pub")).strip();
+            assertTrue(statusLine.contains("publicKey=" + publicKey), statusLine);
 
             // duplicate start reports already active
             replies.clear();

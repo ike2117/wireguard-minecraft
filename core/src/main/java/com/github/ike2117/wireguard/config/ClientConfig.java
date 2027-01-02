@@ -4,18 +4,29 @@ import com.github.ike2117.wireguard.config.NetworkSyntax.HostPort;
 import com.github.ike2117.wireguard.config.StrictIniParser.Section;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 
 /**
- * A fully validated client-only configuration: exactly one interface, at least one peer, and only
- * loopback-bound client tunnels. {@link #render()} is the only source of the text wireproxy reads.
+ * A fully validated configuration of a dial-out WireGuard peer: exactly one interface, at least one peer,
+ * loopback-bound client tunnels, and opt-in server tunnels that only reach loopback targets.
+ * {@link #render()} is the only source of the text wireproxy reads.
  */
-record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
+record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels, List<ServerTunnel> serverTunnels) {
+    private static final int DEFAULT_SERVER_INACTIVITY_TIMEOUT = 60;
+    private static final int MAX_SERVER_INACTIVITY_TIMEOUT = 86400;
+    /** Shortest {@code AllowedIPs} prefixes accepted next to server tunnels. */
+    private static final int MIN_INBOUND_PREFIX_IPV4 = 8;
+    private static final int MIN_INBOUND_PREFIX_IPV6 = 32;
+    /** TCP ports of SSH, Pterodactyl SFTP, Docker, RCON, and common admin panels and metrics. */
+    private static final Set<Integer> ADMIN_PORTS = Set.of(22, 2022, 2375, 2376, 8080, 9090, 25575);
+
     /** Lists are canonical and comma-separated; optional fields are {@code null} if unset. */
     record Interface(String privateKey, String address, String dns, Integer mtu) {}
 
@@ -25,6 +36,20 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
     record Tunnel(boolean udp, HostPort bindAddress, HostPort target, Integer inactivityTimeout) {}
 
     /**
+     * Opens {@code listenPort} on the WireGuard side and forwards it to a loopback {@code target}.
+     * {@code inactivityTimeout} is always set for UDP and never for TCP.
+     */
+    record ServerTunnel(boolean udp, int listenPort, HostPort target, Integer inactivityTimeout) {
+        String section() {
+            return sectionOf(udp);
+        }
+
+        static String sectionOf(boolean udp) {
+            return udp ? "[UDPServerTunnel]" : "[TCPServerTunnel]";
+        }
+    }
+
+    /**
      * Validates the assembled sections of a whole configuration. {@code env} resolves {@code $VAR}
      * references in {@code PrivateKey} and {@code PublicKey}.
      */
@@ -32,6 +57,7 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
         Interface iface = null;
         List<Peer> peers = new ArrayList<>();
         List<Tunnel> tunnels = new ArrayList<>();
+        List<ServerTunnel> serverTunnels = new ArrayList<>();
         for (Section section : sections) {
             Map<String, String> values = section.values();
             switch (section.name()) {
@@ -44,6 +70,8 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
                 case StrictIniParser.PEER -> peers.add(parsePeer(values, env));
                 case StrictIniParser.TCP_CLIENT_TUNNEL -> tunnels.add(parseTunnel(values, false));
                 case StrictIniParser.UDP_PROXY_TUNNEL -> tunnels.add(parseTunnel(values, true));
+                case StrictIniParser.TCP_SERVER_TUNNEL -> serverTunnels.add(parseServerTunnel(values, false));
+                case StrictIniParser.UDP_SERVER_TUNNEL -> serverTunnels.add(parseServerTunnel(values, true));
                 default -> {
                     if (!section.name().isEmpty() || !values.isEmpty()) {
                         throw new ConfigIssueException("configuration contains unresolved top-level directives");
@@ -57,7 +85,94 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
         if (peers.isEmpty()) {
             throw new ConfigIssueException("[Peer] section with a PublicKey is missing");
         }
-        return new ClientConfig(iface, List.copyOf(peers), List.copyOf(tunnels));
+        if (!serverTunnels.isEmpty()) {
+            validateInboundSources(iface, peers);
+            validateServerTunnels(serverTunnels, tunnels);
+        }
+        return new ClientConfig(iface, List.copyOf(peers), List.copyOf(tunnels), List.copyOf(serverTunnels));
+    }
+
+    /** wireproxy has no source filter of its own, so {@code AllowedIPs} decides who can use server tunnels. */
+    private static void validateInboundSources(Interface iface, List<Peer> peers) throws ConfigIssueException {
+        if (iface.address() == null) {
+            throw new ConfigIssueException("[Interface] Address is required by [TCPServerTunnel] and [UDPServerTunnel]");
+        }
+        for (Peer peer : peers) {
+            // wireproxy would read a missing list as "any address".
+            if (peer.allowedIps() == null) {
+                throw new ConfigIssueException(
+                    "[Peer] AllowedIPs is required by [TCPServerTunnel] and [UDPServerTunnel]; "
+                        + "set it to the address of the remote proxy, such as 10.10.0.1/32"
+                );
+            }
+            for (String network : peer.allowedIps().split(", ")) {
+                if (prefixLength(network) < (isIpv6(network) ? MIN_INBOUND_PREFIX_IPV6 : MIN_INBOUND_PREFIX_IPV4)) {
+                    throw new ConfigIssueException(
+                        "[Peer] AllowedIPs is too broad for [TCPServerTunnel] and [UDPServerTunnel] (shortest prefix: /"
+                            + MIN_INBOUND_PREFIX_IPV4 + " for IPv4, /" + MIN_INBOUND_PREFIX_IPV6 + " for IPv6)"
+                    );
+                }
+            }
+        }
+    }
+
+    private static void validateServerTunnels(List<ServerTunnel> serverTunnels, List<Tunnel> tunnels)
+        throws ConfigIssueException {
+        Set<Integer> tcpPorts = new HashSet<>();
+        Set<Integer> udpPorts = new HashSet<>();
+        for (ServerTunnel server : serverTunnels) {
+            // wireproxy exits if it cannot open a port. TCP and UDP ports are independent.
+            if (!(server.udp() ? udpPorts : tcpPorts).add(server.listenPort())) {
+                throw new ConfigIssueException(server.section() + " ListenPort is used by more than one section");
+            }
+            // Otherwise remote peers could reach the client tunnel's target with the identity of this host.
+            for (Tunnel client : tunnels) {
+                if (client.udp() == server.udp() && client.bindAddress().equals(server.target())) {
+                    throw new ConfigIssueException(
+                        server.section() + " Target must not be the BindAddress of a client tunnel"
+                    );
+                }
+            }
+        }
+    }
+
+    /** What the operator should know about the ports opened to the WireGuard side. Never contains keys. */
+    List<String> warnings() {
+        if (serverTunnels.isEmpty()) {
+            return List.of();
+        }
+        List<String> warnings = new ArrayList<>();
+        warnings.add("Inbound ports open to the addresses in [Peer] AllowedIPs: " + serverTunnels.stream()
+            .map(server -> (server.udp() ? "UDP " : "TCP ") + server.listenPort() + " -> " + server.target())
+            .collect(Collectors.joining(", ")));
+        for (ServerTunnel server : serverTunnels) {
+            if (!server.udp() && ADMIN_PORTS.contains(server.target().port())) {
+                warnings.add(server.section() + " Target uses port " + server.target().port()
+                    + ", which is common for administration; make sure that remote peers should reach it");
+            }
+        }
+        for (Peer peer : peers) {
+            for (String network : peer.allowedIps().split(", ")) {
+                if (prefixLength(network) < (isIpv6(network) ? 128 : 32)) {
+                    warnings.add("[Peer] AllowedIPs contains " + network + "; every address in it can use the inbound "
+                        + "ports. Prefer the single address of the remote proxy");
+                }
+            }
+        }
+        return List.copyOf(warnings);
+    }
+
+    /** Whether this needs a wireproxy with {@code [UDPServerTunnel]}, which others silently ignore. */
+    boolean usesUdpServerTunnel() {
+        return serverTunnels.stream().anyMatch(ServerTunnel::udp);
+    }
+
+    private static boolean isIpv6(String network) {
+        return network.indexOf(':') >= 0;
+    }
+
+    private static int prefixLength(String network) {
+        return Integer.parseInt(network.substring(network.indexOf('/') + 1));
     }
 
     /** Canonical wireproxy configuration, generated only from validated fields. */
@@ -82,6 +197,12 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
             append(out, "Target", tunnel.target());
             append(out, "InactivityTimeout", tunnel.inactivityTimeout());
         }
+        for (ServerTunnel server : serverTunnels) {
+            out.append('\n').append(server.section()).append('\n');
+            append(out, "ListenPort", server.listenPort());
+            append(out, "Target", server.target());
+            append(out, "InactivityTimeout", server.inactivityTimeout());
+        }
         return out.toString();
     }
 
@@ -101,7 +222,8 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
     /** Omits key material, unlike the default record representation. */
     @Override
     public String toString() {
-        return "ClientConfig[peers=" + peers.size() + ", tunnels=" + tunnels.size() + "]";
+        return "ClientConfig[peers=" + peers.size() + ", tunnels=" + tunnels.size()
+            + ", serverTunnels=" + serverTunnels.size() + "]";
     }
 
     private static void append(StringBuilder out, String name, Object value) {
@@ -110,10 +232,15 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
         }
     }
 
+    /** The validated {@code PrivateKey} of an {@code [Interface]} section. */
+    static String privateKey(Map<String, String> values, Map<String, String> env) throws ConfigIssueException {
+        return key("[Interface] PrivateKey", expand("[Interface] PrivateKey", values.get("privatekey"), env));
+    }
+
     private static Interface parseInterface(Map<String, String> values, Map<String, String> env)
         throws ConfigIssueException {
         return new Interface(
-            key("[Interface] PrivateKey", expand("[Interface] PrivateKey", values.get("privatekey"), env)),
+            privateKey(values, env),
             list("[Interface] Address", values.get("address"), "IP addresses with an optional /prefix",
                 item -> item.indexOf('/') < 0 ? NetworkSyntax.ip(item) : NetworkSyntax.cidr(item)),
             list("[Interface] DNS", values.get("dns"), "IP addresses", NetworkSyntax::ip),
@@ -148,6 +275,29 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
         );
     }
 
+    private static ServerTunnel parseServerTunnel(Map<String, String> values, boolean udp) throws ConfigIssueException {
+        String label = ServerTunnel.sectionOf(udp);
+        Integer listenPort = integer(label + " ListenPort", values.get("listenport"), 1, 65535);
+        if (listenPort == null) {
+            throw new ConfigIssueException(label + " ListenPort is required");
+        }
+        HostPort target = numericHostPort(label + " Target", values.get("target"));
+        // Remote peers must not reach the LAN, other containers or cloud metadata through this host.
+        if (!target.isLoopback()) {
+            throw new ConfigIssueException(label + " Target must be a numeric loopback address (127.0.0.0/8 or [::1])");
+        }
+        Integer timeout = null;
+        if (udp) {
+            timeout = integer(
+                label + " InactivityTimeout", values.get("inactivitytimeout"), 1, MAX_SERVER_INACTIVITY_TIMEOUT
+            );
+            if (timeout == null) {
+                timeout = DEFAULT_SERVER_INACTIVITY_TIMEOUT;
+            }
+        }
+        return new ServerTunnel(udp, listenPort, target, timeout);
+    }
+
     /** wireproxy expands these references itself, but the snapshot must only contain validated values. */
     private static String expand(String name, String value, Map<String, String> env) throws ConfigIssueException {
         if (value == null || !value.startsWith("$")) {
@@ -164,19 +314,25 @@ record ClientConfig(Interface iface, List<Peer> peers, List<Tunnel> tunnels) {
         if (isPlaceholderOrBlank(value)) {
             throw new ConfigIssueException(name + " is missing or still set to a placeholder value");
         }
-        try {
-            if (value.length() == 44 && Base64.getDecoder().decode(value).length == 32) {
-                return value;
-            }
-        } catch (IllegalArgumentException ignored) {
-            // Reported below without echoing the value.
+        if (!isKey(value)) {
+            throw new ConfigIssueException(
+                name + " is not a valid WireGuard key (expected 32 bytes encoded as base64)"
+            );
         }
-        throw new ConfigIssueException(name + " is not a valid WireGuard key (expected 32 bytes encoded as base64)");
+        return value;
+    }
+
+    static boolean isKey(String value) {
+        try {
+            return value != null && value.length() == 44 && Base64.getDecoder().decode(value).length == 32;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private static HostPort endpoint(String value) throws ConfigIssueException {
         if (value == null || value.isBlank()) {
-            throw new ConfigIssueException("[Peer] Endpoint is required in client-only mode");
+            throw new ConfigIssueException("[Peer] Endpoint is required (this host always dials out)");
         }
         if (isPlaceholderEndpoint(value)) {
             throw new ConfigIssueException("[Peer] Endpoint is still set to an example placeholder");

@@ -34,6 +34,7 @@ world/
 *.conf
 *.key
 *.psk
+wireguard.pub
 wireguard.properties
 wireguard.toml
 wireguard.json

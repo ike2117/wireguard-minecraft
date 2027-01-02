@@ -79,7 +79,7 @@ class BinaryExtractorTest {
         );
         assertTrue(ex.getMessage().contains("/bin/linux-amd64/wireproxy"));
         assertTrue(ex.getMessage().contains("-PbundleWireProxy=true"));
-        assertFalse(ex.getMessage().contains("fetchWireProxyBinaries"));
+        assertFalse(ex.getMessage().contains("buildWireProxyBinaries"));
     }
 
     @Test
