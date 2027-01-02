@@ -37,17 +37,17 @@ final class VelocityWireGuardCommand implements SimpleCommand {
             return;
         }
         if (!isAuthorized(source)) {
-            deliverReplySafely(source, "You do not have permission to manage WireGuard.");
+            deliverReplySafely(source, this.logger, "You do not have permission to manage WireGuard.");
             return;
         }
         if (this.commandHandler == null) {
-            deliverReplySafely(source, "WireGuard plugin is not initialized.");
+            deliverReplySafely(source, this.logger, "WireGuard plugin is not initialized.");
             return;
         }
         String alias = invocation.alias();
         this.commandHandler.execute(
             invocation.arguments(),
-            message -> deliverReplySafely(source, usageForAlias(message, alias))
+            message -> deliverReplySafely(source, this.logger, usageForAlias(message, alias))
         );
     }
 
@@ -72,6 +72,11 @@ final class VelocityWireGuardCommand implements SimpleCommand {
     }
 
     static boolean isAuthorized(CommandSource source) {
+        return isAuthorized(source, ADMIN_PERMISSION);
+    }
+
+    /** Whether the source is the console or was explicitly granted {@code permission}. */
+    static boolean isAuthorized(CommandSource source, String permission) {
         if (source == null) {
             return false;
         }
@@ -79,20 +84,20 @@ final class VelocityWireGuardCommand implements SimpleCommand {
             return true;
         }
         try {
-            return source.hasPermission(ADMIN_PERMISSION);
+            return source.hasPermission(permission);
         } catch (Throwable ignored) {
             return false;
         }
     }
 
-    private void deliverReplySafely(CommandSource source, String message) {
+    static void deliverReplySafely(CommandSource source, WireGuardLogger logger, String message) {
         if (message == null) {
             return;
         }
         try {
             source.sendMessage(Component.text(message));
         } catch (Throwable t) {
-            this.logger.warn("Failed to deliver command reply: " + t.getClass().getSimpleName());
+            logger.warn("Failed to deliver command reply: " + t.getClass().getSimpleName());
         }
     }
 }

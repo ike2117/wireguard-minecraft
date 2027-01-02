@@ -3,6 +3,8 @@ package com.github.ike2117.wireguard;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.github.ike2117.wireguard.binary.BinaryExtractor;
@@ -20,7 +22,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -673,6 +677,181 @@ class WireProxyManagerTest {
             waitUntil(() -> Files.exists(launched) && launched.toFile().length() > 0, 5000);
             assertEquals("original", Files.readString(launched).strip());
             assertEquals(WireProxyState.RUNNING, manager.state());
+        }
+    }
+
+    private static List<TunnelRtt> await(CompletableFuture<List<TunnelRtt>> measurement) throws Exception {
+        return measurement.get(5, TimeUnit.SECONDS);
+    }
+
+    private static String failure(CompletableFuture<List<TunnelRtt>> measurement) {
+        return assertThrows(ExecutionException.class, () -> await(measurement)).getCause().getMessage();
+    }
+
+    @Test
+    void measuresTunnelRttOverTheStdinOfWireproxy() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        Path answer = tempDir.resolve("answer");
+        String script = """
+            #!/bin/sh
+            [ "$3" = "--rtt-stdio" ] || exit 1
+            echo "other output"
+            while read -r id; do
+              while [ ! -e '%s' ]; do sleep 0.02; done
+              echo "rtt 999 unreachable peer(late)"
+              echo "rtt $id icmp peer(AbCd\u2026WxYz) 10.10.0.1 17.04 18.26 20.5"
+              echo "rtt $id handshake peer(EfGh\u2026StUv) 19.5 4.1"
+              echo "rtt $id unreachable peer(IjKl\u2026OpQr)"
+              echo "rtt $id done"
+            done
+            """.formatted(answer);
+        RecordingLogger logger = new RecordingLogger();
+        try (WireProxyManager manager = scriptManager(script, logger, Map.of(), Duration.ofSeconds(1))) {
+            assertEquals("WireGuard is stopped", failure(manager.measureTunnelRtt()));
+            manager.start();
+            waitUntil(() -> manager.state() == WireProxyState.RUNNING, 3000);
+
+            CompletableFuture<List<TunnelRtt>> first = manager.measureTunnelRtt();
+            assertSame(first, manager.measureTunnelRtt(), "a running measurement is shared");
+            assertFalse(first.isDone());
+            Files.createFile(answer);
+            assertEquals(List.of(
+                "peer(AbCd\u2026WxYz) 18.3 ms avg | 17.0-20.5 ms, ping 10.10.0.1",
+                "peer(EfGh\u2026StUv) 19.5 ms | handshake, 4s ago",
+                "peer(IjKl\u2026OpQr) unreachable | no ping or handshake reply"
+            ), await(first).stream().map(rtt -> rtt.peer() + " " + rtt.rtt() + " | " + rtt.detail()).toList());
+            assertSame(first, manager.measureTunnelRtt(), "a recent result is reused");
+            assertTrue(logger.infos.contains("[WireProxy] other output"));
+            assertFalse(logger.infos.toString().contains("rtt 1"), logger.infos.toString());
+
+            // A stop neither waits for a running measurement nor leaves it hanging.
+            Files.delete(answer);
+            manager.reload();
+            waitUntil(() -> manager.state() == WireProxyState.RUNNING, 3000);
+            CompletableFuture<List<TunnelRtt>> interrupted = manager.measureTunnelRtt();
+            assertFalse(interrupted.isDone(), "a new process has no old results");
+            manager.stop();
+            assertEquals("wireproxy stopped", failure(interrupted));
+        }
+    }
+
+    @Test
+    void externalBinaryWithoutRttSupportStartsNormallyAndReportsItsHandshakes() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        Path binary = tempDir.resolve("external");
+        Path answer = tempDir.resolve("answer");
+        for (boolean supported : new boolean[] { false, true }) {
+            Files.deleteIfExists(answer);
+            // Like wireproxy, this exits with 0 after printing its usage.
+            Files.writeString(binary, """
+                #!/bin/sh
+                if [ "$1" = "--help" ]; then echo "usage: [--silent] %s"; exit 0; fi
+                echo "args: $*"
+                peer="DEBUG: 2026/01/01 00:00:00 peer(AbCd\u2026WxYz) -"
+                echo "$peer Received handshake response" >&2
+                while [ ! -e '%s' ]; do sleep 0.02; done
+                echo "$peer Sending handshake initiation" >&2
+                sleep 0.2
+                echo "$peer Received handshake response" >&2
+                exec sleep 30
+                """.formatted(supported ? "[--rtt-stdio]" : "", answer));
+            Files.setPosixFilePermissions(binary, PosixFilePermissions.fromString("rwx------"));
+            Map<String, String> env = Map.of(WireProxyManager.ENV_WIREPROXY_BIN, binary.toString());
+            RecordingLogger logger = new RecordingLogger();
+            try (WireProxyManager manager = scriptManager("unused", logger, env, Duration.ofSeconds(1))) {
+                manager.start();
+                waitUntil(() -> logger.infos.stream().anyMatch(i -> i.contains("args: ")), 5000);
+                assertEquals(supported, logger.infos.stream().anyMatch(i -> i.contains("--rtt-stdio")));
+                if (supported) {
+                    continue;
+                }
+                // A response to a handshake that was not seen starting has no round-trip time.
+                waitUntil(() -> logger.infos.stream().anyMatch(i -> i.contains("is connected")), 3000);
+                assertTrue(failure(manager.measureTunnelRtt()).contains("no handshake timed yet"));
+                Files.createFile(answer);
+                waitUntil(() -> !manager.measureTunnelRtt().isCompletedExceptionally(), 3000);
+                TunnelRtt rtt = await(manager.measureTunnelRtt()).get(0);
+                assertEquals("peer(AbCd\u2026WxYz)", rtt.peer());
+                assertEquals(TunnelRtt.Kind.ESTIMATE, rtt.kind());
+                assertTrue(rtt.rtt().matches("~[23]\\d\\d\\.\\d ms \\(est\\.\\)"), rtt.rtt());
+                assertTrue(rtt.detail().startsWith("log handshake"), rtt.detail());
+            }
+        }
+    }
+
+    @Test
+    void checksExternalBinaryBeforeEveryRun() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        String udpConf = VALID_CONF + "[UDPServerTunnel]\nListenPort = 24454\nTarget = 127.0.0.1:24454\n";
+        Path binary = tempDir.resolve("external");
+        Path ran = tempDir.resolve("ran");
+        Path other = tempDir.resolve("other");
+        Files.writeString(other, "#!/bin/sh\necho x > '" + ran + "'\nexec sleep 30\n");
+        Files.setPosixFilePermissions(other, PosixFilePermissions.fromString("rwx------"));
+        // Replaces itself with a symbolic link, which is never accepted, when run with the given condition.
+        String script = """
+            #!/bin/sh
+            if %s; then ln -sf '%s' "$0"; fi
+            [ "$1" = "--help" ] && exit 0
+            grep -q 'ListenPort = invalid' "$3" && exit 1
+            [ "$1" = "-n" ] || exec sleep 30
+            """;
+        String help = "[ \"$1\" = --help ]";
+        String firstUdpCheck = "[ \"$1\" = -n ] && grep -q 'ListenPort = invalid' \"$3\"";
+        String secondUdpCheck = "[ \"$1\" = -n ] && ! grep -q 'ListenPort = invalid' \"$3\"";
+        Map<String, String> env = Map.of(WireProxyManager.ENV_WIREPROXY_BIN, binary.toString());
+        for (String[] c : new String[][] {
+            { VALID_CONF, help }, { udpConf, help }, { udpConf, firstUdpCheck }, { udpConf, secondUdpCheck }
+        }) {
+            Files.deleteIfExists(binary);
+            Files.writeString(binary, script.formatted(c[1], other));
+            Files.setPosixFilePermissions(binary, PosixFilePermissions.fromString("rwx------"));
+            try (WireProxyManager manager = scriptManager("unused", new RecordingLogger(), env, Duration.ofSeconds(1))) {
+                Files.writeString(tempDir.resolve(WireProxyConfigManager.CONFIG_FILE_NAME), c[0]);
+                manager.start();
+                waitUntil(() -> manager.state() != WireProxyState.STARTING, 5000);
+                assertEquals(WireProxyState.FAILED, manager.state(), c[1]);
+                assertTrue(manager.status().detailMessage().contains("symbolic link"), manager.status().detailMessage());
+                assertFalse(Files.exists(ran), c[1]);
+            }
+        }
+    }
+
+    @Test
+    void stopsProcessThatIgnoresSigtermWhileItsStdinIsFull() throws Exception {
+        Assumptions.assumeTrue(HostPlatform.detect().isPosix(), "Requires POSIX /bin/sh");
+        Path ready = tempDir.resolve("ready");
+        // Fills its own stdin through /proc, so that the next request blocks its writer. The write blocks once the pipe
+        // is full, whatever its capacity. TERM would not end it, since child processes inherit the trap.
+        String script = """
+            #!/bin/sh
+            trap '' TERM
+            timeout -s KILL 1 cat /dev/zero > /proc/$$/fd/0
+            touch '%s'
+            while :; do sleep 0.1; done
+            """.formatted(ready);
+        Assumptions.assumeTrue(Files.exists(Path.of("/proc/self/fd/0")), "Requires Linux /proc");
+        WireProxyManager manager = scriptManager(script, new RecordingLogger(), Map.of(), Duration.ofMillis(200));
+        try {
+            manager.start();
+            waitUntil(() -> Files.exists(ready), 10_000);
+            ProcessHandle process = ProcessHandle.of(manager.status().pid()).orElseThrow();
+            CompletableFuture<List<TunnelRtt>> measurement = manager.measureTunnelRtt();
+            waitUntil(() -> Thread.getAllStackTraces().entrySet().stream().anyMatch(t ->
+                t.getKey().getName().equals("wireguard-rtt-request")
+                    && Stream.of(t.getValue()).anyMatch(frame -> frame.getMethodName().equals("writeBytes"))
+            ), 5000);
+
+            CompletableFuture<Void> stop = CompletableFuture.runAsync(manager::stop);
+            try {
+                stop.get(5, TimeUnit.SECONDS);
+            } finally {
+                process.destroyForcibly(); // also releases a stop() that hangs
+            }
+            assertEquals(WireProxyState.STOPPED, manager.state());
+            assertEquals("wireproxy stopped", failure(measurement));
+        } finally {
+            manager.close();
         }
     }
 

@@ -4,14 +4,32 @@ main: com.github.ike2117.wireguard.bukkit.BukkitWireGuardBootstrap
 api-version: '1.17'
 folia-supported: true
 author: ike2117
+softdepend: [Geyser-Spigot]
 description: Cross-platform userspace WireGuard (wireproxy) wrapper for Bukkit, Spigot, Paper, and Folia servers.
 commands:
   wireguard:
     description: Control and monitor the managed wireproxy tunnel.
-    usage: /<command> <start|stop|restart|status|reload>
+    usage: /<command> <start|stop|restart|status|reload|rtt>
     aliases: [wg]
     permission: wireguard.admin
+  rtt:
+    description: Show your round-trip time to the server.
+    usage: /<command> [player]
+    permission: wireguard.rtt
 permissions:
   wireguard.admin:
-    description: Allows starting, stopping, restarting, reloading, and inspecting WireGuard status.
+    description: Allows starting, stopping, restarting, reloading, and inspecting WireGuard status, and everything below.
+    default: op
+    children:
+      wireguard.rtt: true
+      wireguard.rtt.others: true
+      wireguard.rtt.details: true
+  wireguard.rtt:
+    description: Allows /rtt for the own round-trip time.
+    default: true
+  wireguard.rtt.others:
+    description: Allows /rtt <player> for the round-trip time of other players.
+    default: op
+  wireguard.rtt.details:
+    description: Also shows the round-trip time of the WireGuard tunnel in /rtt.
     default: op

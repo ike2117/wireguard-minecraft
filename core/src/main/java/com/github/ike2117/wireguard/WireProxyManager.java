@@ -14,10 +14,12 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -101,6 +103,9 @@ public final class WireProxyManager implements AutoCloseable {
         Path snapshotPath;
         String snapshotSha256;
         boolean usesUdpServerTunnel;
+        /** Of the current process; {@code rtt} is {@code null} if its binary cannot measure. */
+        WireProxyLog log;
+        TunnelRttChannel rtt;
         Set<String> redactSecrets = Set.of();
     }
 
@@ -204,6 +209,30 @@ public final class WireProxyManager implements AutoCloseable {
                 detailMessage
             );
         }
+    }
+
+    /**
+     * Measures the round-trip time through the tunnel to every peer, without blocking. The result is for admins only.
+     * It fails with a message for them if the tunnel is not running. The future can complete on any thread.
+     */
+    public CompletableFuture<List<TunnelRtt>> measureTunnelRtt() {
+        TunnelRttChannel channel;
+        WireProxyLog log;
+        synchronized (stateLock) {
+            if (state != WireProxyState.RUNNING || session == null || session.log == null) {
+                return CompletableFuture.failedFuture(new IllegalStateException("WireGuard is " + state.label()));
+            }
+            channel = session.rtt;
+            log = session.log;
+        }
+        if (channel != null) {
+            return channel.measure();
+        }
+        List<TunnelRtt> handshakes = log.handshakeRtts();
+        return handshakes.isEmpty()
+            ? CompletableFuture.failedFuture(new IllegalStateException(
+                "external wireproxy, no handshake timed yet"))
+            : CompletableFuture.completedFuture(handshakes);
     }
 
     /**
@@ -395,9 +424,8 @@ public final class WireProxyManager implements AutoCloseable {
     }
 
     private Path resolveAndVerifyBinary(Path configDir, boolean logCached) throws IOException {
-        String customBin = env.get(ENV_WIREPROXY_BIN);
-        if (customBin != null && !customBin.isBlank()) {
-            Path override = Path.of(customBin.trim());
+        if (usesExternalBinary()) {
+            Path override = Path.of(env.get(ENV_WIREPROXY_BIN).trim());
             if (Files.isSymbolicLink(override)) {
                 throw new IOException(
                     ENV_WIREPROXY_BIN + " must not be a symbolic link; set it to the real path of the binary: "
@@ -435,6 +463,11 @@ public final class WireProxyManager implements AutoCloseable {
             );
         }
         return extraction.binaryPath();
+    }
+
+    private boolean usesExternalBinary() {
+        String customBin = env.get(ENV_WIREPROXY_BIN);
+        return customBin != null && !customBin.isBlank();
     }
 
     private static HostPlatform detectHostOrNull() {
@@ -485,20 +518,19 @@ public final class WireProxyManager implements AutoCloseable {
 
         while (true) {
             Path verifiedBinary;
+            boolean measuresRtt;
             try {
-                // Re-verify both binary and private config snapshot before every launch/restart.
-                verifiedBinary = resolveAndVerifyBinary(configDir, false);
-                if (run.usesUdpServerTunnel && !UdpServerTunnelProbe.isSupported(verifiedBinary, configDir)) {
+                // Every run of the binary, for a check or the launch, can replace it, so verify it before each of them.
+                UdpServerTunnelProbe.VerifiedBinary binary = () -> resolveAndVerifyBinary(configDir, false);
+                measuresRtt = !usesExternalBinary() || TunnelRttChannel.isSupported(binary.verify());
+                if (run.usesUdpServerTunnel && !UdpServerTunnelProbe.isSupported(binary, configDir)) {
                     throw new IOException(
-                        "this wireproxy does not support [UDPServerTunnel] and would silently ignore it: " + verifiedBinary
+                        "this wireproxy does not support [UDPServerTunnel] and would silently ignore it: " + binary.verify()
                             + ". Use the binary bundled in release JARs (unset " + ENV_WIREPROXY_BIN
                             + "), or remove the [UDPServerTunnel] sections"
                     );
                 }
-                if (run.usesUdpServerTunnel) {
-                    // The check above can take seconds, in which the binary may have changed.
-                    verifiedBinary = resolveAndVerifyBinary(configDir, false);
-                }
+                verifiedBinary = binary.verify();
                 activeBinaryPath = verifiedBinary;
                 verifySnapshotIntegrity(run); // last, so that nothing slow comes between this and the launch
             } catch (InterruptedException e) {
@@ -515,12 +547,16 @@ public final class WireProxyManager implements AutoCloseable {
                 return;
             }
 
-            ProcessBuilder builder = new ProcessBuilder(
-                verifiedBinary.toAbsolutePath().toString(),
-                "-c",
-                run.snapshotPath.toAbsolutePath().toString()
-            ).directory(configDir.toFile());
+            List<String> command = new ArrayList<>(List.of(
+                verifiedBinary.toAbsolutePath().toString(), "-c", run.snapshotPath.toAbsolutePath().toString()
+            ));
+            if (measuresRtt) {
+                command.add(TunnelRttChannel.FLAG);
+            }
+            ProcessBuilder builder = new ProcessBuilder(command).directory(configDir.toFile());
 
+            WireProxyLog log = new WireProxyLog(platform.logger(), isDebug());
+            TunnelRttChannel rtt = null;
             Process proc = null;
             IOException launchFailure = null;
             synchronized (stateLock) {
@@ -530,7 +566,10 @@ public final class WireProxyManager implements AutoCloseable {
                 // Spawned under the lock so stop() either prevents the launch or sees the process.
                 try {
                     proc = builder.start();
+                    rtt = measuresRtt ? new TunnelRttChannel(proc.getOutputStream()) : null;
                     run.process = proc;
+                    run.log = log;
+                    run.rtt = rtt;
                     run.startedNanos = System.nanoTime();
                     detailMessage = null;
                     state = WireProxyState.RUNNING;
@@ -547,17 +586,22 @@ public final class WireProxyManager implements AutoCloseable {
                 platform.logger().info(
                     "Started wireproxy subprocess (pid=" + proc.pid() + ", platform=" + platform.platformName() + ")"
                 );
+                TunnelRttChannel channel = rtt;
                 Thread stdoutPipe = startLogPipe(
-                    proc.getInputStream(), "wireproxy-stdout-", run.redactSecrets, platform.logger()::info
+                    proc.getInputStream(), "wireproxy-stdout-", run.redactSecrets,
+                    channel == null ? line -> false : channel::accept, platform.logger()::info
                 );
                 Thread stderrPipe = startLogPipe(
-                    proc.getErrorStream(), "wireproxy-stderr-", run.redactSecrets,
-                    new WireProxyLog(platform.logger(), isDebug())::stderr
+                    proc.getErrorStream(), "wireproxy-stderr-", run.redactSecrets, line -> false, log::stderr
                 );
                 try {
                     exitCode = proc.waitFor();
                 } catch (InterruptedException e) {
                     return; // supervise() disposes of the process if it is still alive.
+                } finally {
+                    if (channel != null) {
+                        channel.close();
+                    }
                 }
                 joinQuietly(stdoutPipe, 500L);
                 joinQuietly(stderrPipe, 500L);
@@ -617,13 +661,16 @@ public final class WireProxyManager implements AutoCloseable {
     /**
      * Attempts graceful {@code destroy()}, then escalates to {@code destroyForcibly()} and confirms
      * termination. Returns {@code true} iff the process is confirmed no longer alive.
+     *
+     * <p>Signals go through the {@link ProcessHandle}, because the methods of {@link Process} also close its streams,
+     * which waits for a thread that is writing to a process that does not read.
      */
     private boolean terminateProcess(Process proc) {
         if (!proc.isAlive()) {
             return true;
         }
         platform.logger().info("Stopping wireproxy subprocess (pid=" + proc.pid() + ")...");
-        proc.destroy();
+        proc.toHandle().destroy();
         try {
             boolean exited = proc.waitFor(Math.max(1L, gracefulShutdownTimeout.toMillis()), TimeUnit.MILLISECONDS);
             if (exited && !proc.isAlive()) {
@@ -641,7 +688,7 @@ public final class WireProxyManager implements AutoCloseable {
     }
 
     private static boolean defaultForcibleTerminate(Process proc) {
-        proc.destroyForcibly();
+        proc.toHandle().destroyForcibly();
         try {
             boolean exited = proc.waitFor(FORCIBLE_SHUTDOWN_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             return exited && !proc.isAlive();
@@ -655,13 +702,14 @@ public final class WireProxyManager implements AutoCloseable {
         InputStream stream,
         String threadPrefix,
         Set<String> redactSecrets,
+        Predicate<String> consumer,
         Consumer<String> sink
     ) {
         Thread thread = new Thread(() -> {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
-                    if (!line.isEmpty()) {
+                    if (!line.isEmpty() && !consumer.test(line)) {
                         sink.accept(LOG_PREFIX + redactLogLine(line, redactSecrets));
                     }
                 }

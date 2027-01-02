@@ -244,11 +244,49 @@ Proxy commands take precedence over backend ones. For players holding `wireguard
 
 For players without the permission, `/wireguard` and `/wg` are still forwarded to the backend when executed. Tab completion is different: Velocity builds from before [May 2024](https://github.com/PaperMC/Velocity/commit/42d42883341c240b4ecf059707429c8aaa8d17cf) can consume completion requests for any alias registered on the proxy regardless of permission, so these players may lose backend argument completion for `/wg`.
 
-- `/wireguard status` (alias `/wg status`) — live state (`RUNNING` explicitly indicates the `wireproxy` process is running, not a verified WireGuard handshake), PID, uptime, restart count, binary/config path, the public key of this server, and last exit code/detail (never prints private or preshared keys).
+- `/wireguard status` (alias `/wg status`) — state, PID, uptime, the public key of this server, and, if there are any, restarts, the last exit code and the reason of a failure (never private or preshared keys). If `wireproxy` is running, it also **checks whether every peer replies through the tunnel**, like `/wireguard rtt` does: `Tunnel: connected`, or `Tunnel: peer is not replying` after about 10 seconds. Like there, a result of the last 5 seconds is reused. Over RCON, a response cannot be extended later, so it may end with `Any further replies go to the server log`. Running the command again within 5 seconds of a result there shows it. It no longer shows paths: the log names the binary at every start, and the config is listed under [Supported Platforms & Versions](#supported-platforms--versions).
 - `/wireguard start` — start `wireproxy` if stopped/unconfigured (gracefully validates config).
 - `/wireguard stop` — cleanly stop `wireproxy` without triggering watchdog auto-restart.
 - `/wireguard restart` — cleanly stop and restart `wireproxy`.
 - `/wireguard reload` — re-read `wireproxy.conf` + environment overrides, re-validate all rules, and restart or halt gracefully.
+
+- `/wireguard rtt` — measure the round-trip time through the tunnel, see [below](#round-trip-time-rtt).
+
+## Round-Trip Time (`/rtt`)
+
+**Every player can run `/rtt`** to see their own round-trip time, and nothing else: no addresses, proxies or anything about WireGuard. `/rtt` is not registered if another mod or plugin already has a command of that name (on Bukkit, it is still available as `/wireguardminecraft:rtt`).
+
+| Who | Sees | Bukkit, Velocity | Fabric, Forge, NeoForge |
+| --- | --- | --- | --- |
+| Everyone | `/rtt`: their own RTT | `wireguard.rtt`, granted unless you deny it | always |
+| OPs | `/rtt <player>`: the RTT of others, with tab completion | `wireguard.rtt.others` | OP level `>= 2` |
+| OPs | `/rtt` also shows the RTT of the WireGuard tunnel | `wireguard.rtt.details` | OP level `>= 2` |
+
+The console may do everything, and `wireguard.admin` includes all three permissions. On Velocity, which has no OPs, the last two have to be granted. To let everyone check other players, grant `wireguard.rtt.others` to your default group. On Bukkit, vanished players count as offline for players who cannot see them. The other platforms have no such concept, so there the command also finds them.
+
+On Fabric, Forge and NeoForge, functions and `/execute as` can run `/rtt` as a player with more permissions than that player has. It then shows only what the player may see, and nothing at all from functions whose output Minecraft suppresses.
+
+On Bukkit, the name of this plugin is not a secret: command completion hides `/wireguardminecraft:rtt` from players without `wireguard.admin`, but Bukkit's own `/plugins` and `/help` list plugins for everyone unless you deny `bukkit.command.plugins` and `bukkit.command.help`.
+
+### What the Player RTT Covers
+
+It is the ping that the server measures anyway with Minecraft's keep-alives, so running the command causes no traffic. It includes some delay of the client and the server, and is higher than a network ping.
+
+- **Minecraft servers** send a keep-alive every 15 seconds and show an average that changes by a quarter each time. It starts at 0, so **it is too low for the first minute or so after joining**.
+- **Behind mc-proxy, Velocity, BungeeCord or a plain TCP relay,** a backend measures the whole way to the player, including the tunnel: all of them pass keep-alives on.
+- **On Velocity,** the RTT covers only the way between player and proxy. The way to the backend is missing; if it goes through this tunnel, the tunnel RTT shows that part. If the mod is on both the proxy and the backend, the proxy answers `/rtt`. Deny `wireguard.rtt` and do not grant `wireguard.admin` on the proxy for players who should reach the backend's command.
+- **Bedrock players behind Geyser:** Geyser answers keep-alives itself by default, so the server would see about 0 ms. If Geyser runs in the same server, `/rtt` asks Geyser for the real value. If it runs elsewhere, set `forward-player-ping: true` in its config.
+
+### Tunnel RTT
+
+`/wireguard rtt`, and `/rtt` for those who may see details, measure the way to every `[Peer]`. This works for any remote side, with inbound or outbound tunnels, TCP or UDP:
+
+1. **Ping inside the tunnel,** if an address of the peer is known: a single address in its `AllowedIPs` (such as `10.10.0.1/32`), or else the `Target` of an outbound tunnel. The reply names the address. It can belong to another host behind the peer, and the result then includes the way from the peer to that host.
+2. **WireGuard handshake,** if there is no such address or it does not answer pings. Every WireGuard peer has to answer handshakes, whatever its firewall does inside the tunnel. It includes the computing time of both sides, so it reads higher than a ping, by several milliseconds on a busy machine. WireGuard allows a handshake every 5 seconds, so this can take a few seconds or show a result that is a few seconds old.
+
+Results are reused for 5 seconds. Connecting to the `BindAddress` of a tunnel would not tell anything, because `wireproxy` accepts local connections before it contacts the peer. Nothing listens for these requests: the mod asks over the stdin of `wireproxy`, so other users of the host cannot.
+
+With a `WIREPROXY_BIN` that lacks `--rtt-stdio`, such as an upstream release, the tunnel works as usual, but only an estimate from the last handshake that this side started is shown, marked with `~` and `(est.)`, and `/wireguard status` says `no live check` and when that handshake was. It can be some minutes old, and it is the time between two log lines: if the server pauses at that moment, for example for garbage collection, the number can be far too high or close to 0.
 
 ## Project Structure
 

@@ -256,8 +256,10 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
             "com/github/ike2117/wireguard/forge/ForgeWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/neoforge/NeoForgeWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/bukkit/BukkitWireGuardBootstrap.class",
+            "com/github/ike2117/wireguard/bukkit/BukkitRttCommand.class",
             "com/github/ike2117/wireguard/velocity/VelocityWireGuardBootstrap.class",
             "com/github/ike2117/wireguard/velocity/VelocityWireGuardCommand.class",
+            "com/github/ike2117/wireguard/velocity/VelocityRttCommand.class",
         )
         val bundledBinaries = wireproxyTargets.map { it.resourcePath }
         if (bundleWireProxy) {
@@ -323,8 +325,9 @@ val verifyUniversalJar = tasks.register("verifyUniversalJar") {
                             "Bundled binary $bin SHA-256 mismatch inside universal JAR: expected $recordedSha, got $actualSha"
                         )
                     }
-                    // A wireproxy without the patch would silently ignore [UDPServerTunnel].
-                    if (!String(binary, Charsets.ISO_8859_1).contains("UDPServerTunnel listening on")) {
+                    // A wireproxy without the patch would silently ignore [UDPServerTunnel], and not start with --rtt-stdio.
+                    val text = String(binary, Charsets.ISO_8859_1)
+                    if (listOf("UDPServerTunnel listening on", "rtt-stdio").any { it !in text }) {
                         throw GradleException("Bundled binary $bin was built without wireproxy/server-tunnels.patch")
                     }
                 }

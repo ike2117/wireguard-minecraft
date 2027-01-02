@@ -5,6 +5,7 @@ import com.github.ike2117.wireguard.platform.WireGuardBootstrapSupport;
 import com.github.ike2117.wireguard.platform.WireGuardLogger;
 import com.github.ike2117.wireguard.platform.WireGuardPlatform;
 import com.google.inject.Inject;
+import com.velocitypowered.api.command.Command;
 import com.velocitypowered.api.command.CommandManager;
 import com.velocitypowered.api.command.CommandMeta;
 import com.velocitypowered.api.event.Subscribe;
@@ -13,6 +14,8 @@ import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.ProxyServer;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -34,7 +37,7 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
 
     private WireGuardBootstrapSupport support;
     private WireGuardCommandHandler commandHandler;
-    private CommandMeta registeredCommandMeta;
+    private final List<CommandMeta> registeredCommandMetas = new ArrayList<>();
     private boolean initialized;
     private boolean shutdown;
 
@@ -70,7 +73,7 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
         if (this.commandHandler == null) {
             this.commandHandler = new WireGuardCommandHandler(this, this.support);
         }
-        registerCommand();
+        registerCommands();
         this.initialized = true;
         this.commandHandler.startAsync();
     }
@@ -78,7 +81,7 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
     @Subscribe
     public synchronized void onProxyShutdown(ProxyShutdownEvent event) {
         this.shutdown = true;
-        unregisterCommand();
+        unregisterCommands();
         try {
             if (this.support != null) {
                 this.support.close();
@@ -90,46 +93,51 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
         }
     }
 
-    private void registerCommand() {
+    private void registerCommands() {
         if (this.proxyServer == null) {
-            this.logger.warn("ProxyServer is unavailable; skipping /wireguard command registration.");
+            this.logger.warn("ProxyServer is unavailable; skipping command registration.");
             return;
         }
         try {
             CommandManager commandManager = this.proxyServer.getCommandManager();
             if (commandManager == null) {
-                this.logger.warn("CommandManager is unavailable; skipping /wireguard command registration.");
+                this.logger.warn("CommandManager is unavailable; skipping command registration.");
                 return;
             }
+            register(commandManager, new VelocityWireGuardCommand(this.commandHandler, this.logger), "wireguard", "wg");
+            register(commandManager, new VelocityRttCommand(this.proxyServer, this.commandHandler.rtt(), this.logger), "rtt");
+        } catch (Throwable t) {
+            this.logger.error("Failed to register commands on Velocity.", t);
+        }
+    }
+
+    /** Registers a command under those of {@code names} that no other plugin has registered. */
+    private void register(CommandManager commandManager, Command command, String... names) {
+        try {
             // Best effort: Velocity has no atomic register-if-absent, so another plugin can still
             // register an alias between these checks and register() below.
-            boolean wireguardTaken = commandManager.hasCommand("wireguard");
-            boolean wgTaken = commandManager.hasCommand("wg");
-            if (wireguardTaken) {
-                this.logger.warn("Skipping Velocity command '/wireguard' because another plugin already registered it.");
+            List<String> free = new ArrayList<>();
+            for (String name : names) {
+                if (commandManager.hasCommand(name)) {
+                    this.logger.warn(
+                        "Skipping Velocity command '/" + name + "' because another plugin already registered it.");
+                } else {
+                    free.add(name);
+                }
             }
-            if (wgTaken) {
-                this.logger.warn("Skipping Velocity command alias '/wg' because another plugin already registered it.");
-            }
-            if (wireguardTaken && wgTaken) {
+            if (free.isEmpty()) {
                 return;
             }
-
-            CommandMeta.Builder builder;
-            if (!wireguardTaken) {
-                builder = commandManager.metaBuilder("wireguard");
-                if (!wgTaken) {
-                    builder = builder.aliases("wg");
-                }
-            } else {
-                builder = commandManager.metaBuilder("wg");
+            CommandMeta.Builder builder = commandManager.metaBuilder(free.get(0));
+            if (free.size() > 1) {
+                builder = builder.aliases(free.subList(1, free.size()).toArray(new String[0]));
             }
             CommandMeta meta = builder.plugin(this).build();
             // Recorded first so shutdown can also clean up a registration that failed part-way.
-            this.registeredCommandMeta = meta;
-            commandManager.register(meta, new VelocityWireGuardCommand(this.commandHandler, this.logger));
+            this.registeredCommandMetas.add(meta);
+            commandManager.register(meta, command);
         } catch (Throwable t) {
-            this.logger.error("Failed to register /wireguard command on Velocity.", t);
+            this.logger.error("Failed to register /" + names[0] + " command on Velocity.", t);
         }
     }
 
@@ -140,33 +148,34 @@ public final class VelocityWireGuardBootstrap implements WireGuardPlatform {
      * aliases and hints, which another plugin's replacement command can satisfy. Aliases without
      * published metadata (registration failed part-way) have no provable owner and are left alone.
      */
-    private void unregisterCommand() {
-        if (this.registeredCommandMeta == null || this.proxyServer == null) {
-            this.registeredCommandMeta = null;
+    private void unregisterCommands() {
+        List<CommandMeta> metas = List.copyOf(this.registeredCommandMetas);
+        this.registeredCommandMetas.clear();
+        if (metas.isEmpty()) {
             return;
         }
-        CommandMeta meta = this.registeredCommandMeta;
-        this.registeredCommandMeta = null;
         try {
             CommandManager commandManager = this.proxyServer.getCommandManager();
             if (commandManager == null) {
                 return;
             }
-            for (String alias : meta.getAliases()) {
-                // Isolated per alias so one failure does not prevent cleanup of the others.
-                try {
-                    // Best effort: Velocity has no atomic identity-based removal, so another plugin can
-                    // still replace the alias in the tiny window between this check and unregister().
-                    if (commandManager.getCommandMeta(alias) == meta) {
-                        commandManager.unregister(alias);
+            for (CommandMeta meta : metas) {
+                for (String alias : meta.getAliases()) {
+                    // Isolated per alias so one failure does not prevent cleanup of the others.
+                    try {
+                        // Best effort: Velocity has no atomic identity-based removal, so another plugin can
+                        // still replace the alias in the tiny window between this check and unregister().
+                        if (commandManager.getCommandMeta(alias) == meta) {
+                            commandManager.unregister(alias);
+                        }
+                    } catch (Throwable t) {
+                        this.logger.warn("Failed to unregister /" + alias + " command on shutdown: "
+                            + t.getClass().getSimpleName());
                     }
-                } catch (Throwable t) {
-                    this.logger.warn("Failed to unregister /" + alias + " command on shutdown: "
-                        + t.getClass().getSimpleName());
                 }
             }
         } catch (Throwable t) {
-            this.logger.warn("Failed to unregister /wireguard command on shutdown: " + t.getClass().getSimpleName());
+            this.logger.warn("Failed to unregister commands on shutdown: " + t.getClass().getSimpleName());
         }
     }
 

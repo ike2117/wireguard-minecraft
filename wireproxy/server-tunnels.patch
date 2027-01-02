@@ -7,6 +7,36 @@ License:    ISC, the same as wireproxy. See THIRD_PARTY_NOTICES.txt.
 
 See README.md in this directory for what differs from the pull request and how to update this file.
 
+diff --git a/cmd/wireproxy/main.go b/cmd/wireproxy/main.go
+index e993e880b2be9fb96c91eb656e0faeda271ebce3..346e7ae91ef191785b119e93a194e69ab1b81ddf 100644
+--- a/cmd/wireproxy/main.go
++++ b/cmd/wireproxy/main.go
+@@ -215,6 +215,7 @@ func main() {
+ 	info := parser.String("i", "info", &argparse.Options{Help: "Specify the address and port for exposing health status"})
+ 	printVerison := parser.Flag("v", "version", &argparse.Options{Help: "Print version"})
+ 	configTest := parser.Flag("n", "configtest", &argparse.Options{Help: "Configtest mode. Only check the configuration file for validity."})
++	rttStdio := parser.Flag("", "rtt-stdio", &argparse.Options{Help: "Measure the round-trip time to all peers for each line on stdin, and print the results to stdout"})
+ 
+ 	err := parser.Parse(args)
+ 	if err != nil {
+@@ -271,6 +272,7 @@ func main() {
+ 	// Wireguard doesn't allow configuring which FD to use for logging
+ 	// https://github.com/WireGuard/wireguard-go/blob/master/device/logger.go#L39
+ 	// so redirect STDOUT to STDERR, we don't want to print anything to STDOUT anyways
++	stdout := os.Stdout
+ 	os.Stdout = os.Stderr
+ 	logLevel := device.LogLevelVerbose
+ 	if *silent {
+@@ -299,5 +301,9 @@ func main() {
+ 		}()
+ 	}
+ 
++	if *rttStdio {
++		go tun.ServeRTT(conf.Routines, os.Stdin, stdout)
++	}
++
+ 	<-ctx.Done()
+ }
 diff --git a/config.go b/config.go
 index 9bf53ff45c153f6048124e280f6d7d721484e340..fe8b88894eece2f68fb3dfef6ded1981b88cdb1f 100644
 --- a/config.go
@@ -89,10 +119,18 @@ index 9bf53ff45c153f6048124e280f6d7d721484e340..fe8b88894eece2f68fb3dfef6ded1981
  		Device:   device,
  		Routines: routinesSpawners,
 diff --git a/routine.go b/routine.go
-index 731d01751e987551bfbdc8ed0ece5fc2dd03002e..352f17e0b3aa6a24c09051a7c97dab1cc9fa1351 100644
+index 731d01751e987551bfbdc8ed0ece5fc2dd03002e..c5be28b1e32e37819f89fce7310d945a3545ca44 100644
 --- a/routine.go
 +++ b/routine.go
-@@ -345,29 +345,6 @@ func (conf *STDIOTunnelConfig) SpawnRoutine(vt *VirtualTun) {
+@@ -52,6 +52,7 @@ type VirtualTun struct {
+ 	// PingRecord stores the last time an IP was pinged
+ 	PingRecord     map[string]uint64
+ 	PingRecordLock *sync.Mutex
++	handshakes     *handshakeTimer
+ }
+ 
+ // RoutineSpawner spawns a routine (e.g. socks5, tcp static routes) after the configuration is parsed
+@@ -345,29 +346,6 @@ func (conf *STDIOTunnelConfig) SpawnRoutine(vt *VirtualTun) {
  	go STDIOTcpForward(vt, raddr, conf.Input, conf.Output)
  }
  
@@ -122,7 +160,7 @@ index 731d01751e987551bfbdc8ed0ece5fc2dd03002e..352f17e0b3aa6a24c09051a7c97dab1c
  // SpawnRoutine spawns a TCP server on wireguard which acts as a proxy to the specified target
  func (conf *TCPServerTunnelConfig) SpawnRoutine(vt *VirtualTun) {
  	raddr, err := parseAddressPort(conf.Target)
-@@ -381,12 +358,15 @@ func (conf *TCPServerTunnelConfig) SpawnRoutine(vt *VirtualTun) {
+@@ -381,12 +359,15 @@ func (conf *TCPServerTunnelConfig) SpawnRoutine(vt *VirtualTun) {
  		log.Fatal(err)
  	}
  
@@ -139,6 +177,737 @@ index 731d01751e987551bfbdc8ed0ece5fc2dd03002e..352f17e0b3aa6a24c09051a7c97dab1c
  	}
  }
  
+diff --git a/rtt.go b/rtt.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..994c38270cf468233e7a7459949c33569b278fd7
+--- /dev/null
++++ b/rtt.go
+@@ -0,0 +1,338 @@
++package wireproxy
++
++import (
++	"bufio"
++	"bytes"
++	srand "crypto/rand"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"io"
++	"net/netip"
++	"strings"
++	"sync"
++	"time"
++
++	"golang.org/x/net/icmp"
++	"golang.org/x/net/ipv4"
++	"golang.org/x/net/ipv6"
++	"golang.zx2c4.com/wireguard/device"
++)
++
++const (
++	rttPings       = 3
++	rttPingPause   = 100 * time.Millisecond
++	rttPingTimeout = time.Second
++	// The first ping may have to wait for a WireGuard handshake.
++	rttFirstPingTimeout = 2 * time.Second
++	// WireGuard refuses another handshake for RekeyTimeout, and repeats an unanswered one at most 334 ms later.
++	// By then, a peer either has no handshake in progress or WireGuard takes care of it.
++	rttHandshakePause   = device.RekeyTimeout + 500*time.Millisecond
++	rttHandshakeTimeout = rttHandshakePause + 1500*time.Millisecond
++)
++
++// handshakeTimer measures how long peers take to answer a handshake initiation. Every WireGuard peer has to
++// answer those, whatever its firewall does with the traffic inside the tunnel.
++type handshakeTimer struct {
++	mu    sync.Mutex
++	peers map[*device.Peer]*handshakeTimes
++}
++
++type handshakeTimes struct {
++	last time.Time // when this side sent the last handshake message of any kind
++	sent time.Time // zero if no initiation is waiting for its response
++	done time.Time // when rtt was measured
++	rtt  time.Duration
++}
++
++func newHandshakeTimer() *handshakeTimer {
++	return &handshakeTimer{peers: make(map[*device.Peer]*handshakeTimes)}
++}
++
++// wrap returns a logger that also takes the times. wireguard-go has no other hook for handshakes.
++func (h *handshakeTimer) wrap(logger *device.Logger) *device.Logger {
++	return &device.Logger{
++		Verbosef: func(format string, args ...any) {
++			h.observe(format, args)
++			logger.Verbosef(format, args...)
++		},
++		Errorf: logger.Errorf,
++	}
++}
++
++func (h *handshakeTimer) observe(format string, args []any) {
++	switch format {
++	case "%v - Sending handshake initiation", "%v - Sending handshake response", "%v - Received handshake response":
++	default:
++		return
++	}
++	if len(args) != 1 {
++		return
++	}
++	peer, ok := args[0].(*device.Peer)
++	if !ok {
++		return
++	}
++	now := time.Now()
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	times := h.peers[peer]
++	if times == nil {
++		times = &handshakeTimes{}
++		h.peers[peer] = times
++	}
++	switch {
++	case format == "%v - Sending handshake initiation":
++		times.sent, times.last = now, now
++	case format == "%v - Sending handshake response":
++		times.last = now
++	case !times.sent.IsZero():
++		times.rtt, times.done, times.sent = now.Sub(times.sent), now, time.Time{}
++	}
++}
++
++func (h *handshakeTimer) timesOf(peer *device.Peer) handshakeTimes {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if times := h.peers[peer]; times != nil {
++		return *times
++	}
++	return handshakeTimes{}
++}
++
++// unanswered tells whether an initiation still waits for its response. Any packet to the peer then resets the
++// counter after which WireGuard gives up on it. Otherwise that counter is 0, and WireGuard first counts an
++// unanswered initiation after RekeyTimeout, which is later than the last ping of a measurement.
++func (h *handshakeTimer) unanswered(peer *device.Peer) bool {
++	return !h.timesOf(peer).sent.IsZero()
++}
++
++// measure returns the round-trip time and the end of the last handshake if it is recent, and otherwise of the next one.
++// It starts at most one, and only if there was none within rttHandshakePause.
++func (h *handshakeTimer) measure(peer *device.Peer, timeout time.Duration) (rtt time.Duration, done time.Time, ok bool) {
++	started := false
++	for end := time.Now().Add(timeout); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
++		times := h.timesOf(peer)
++		if !times.done.IsZero() && time.Since(times.done) < rttHandshakePause {
++			return times.rtt, times.done, true
++		}
++		if !started && time.Since(times.last) >= rttHandshakePause {
++			started = true
++			// As a retry, because anything else resets the counter after which WireGuard gives up on a peer.
++			_ = peer.SendHandshakeInitiation(true)
++		}
++	}
++	return 0, time.Time{}, false
++}
++
++// rttResult is a line for one peer. String adds the age of a handshake, which grows while other peers are measured.
++type rttResult struct {
++	line      string
++	handshake time.Time // when it ended, or zero if line is not about a handshake
++}
++
++func (r rttResult) String() string {
++	if r.handshake.IsZero() {
++		return r.line
++	}
++	return fmt.Sprintf("%s %.3f", r.line, time.Since(r.handshake).Seconds())
++}
++
++// ServeRTT answers each line "<id>" from in with one line per peer and a final one:
++//
++//	rtt <id> icmp <peer> <address> <min ms> <avg ms> <max ms>
++//	rtt <id> handshake <peer> <ms> <age in seconds>
++//	rtt <id> unreachable <peer>
++//	rtt <id> ignored <peer>      (has the own public key)
++//	rtt <id> done
++//
++// It uses pipes instead of a port, so that only the parent process can ask.
++func (d VirtualTun) ServeRTT(routines []RoutineSpawner, in io.Reader, out io.Writer) {
++	requests := bufio.NewScanner(in)
++	for requests.Scan() {
++		id := strings.TrimSpace(requests.Text())
++		results := make([]rttResult, len(d.Conf.Peers))
++		var wg sync.WaitGroup
++		for i := range d.Conf.Peers {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				results[i] = d.measurePeer(i, routines)
++			}()
++		}
++		wg.Wait()
++		var reply strings.Builder
++		for _, result := range append(results, rttResult{line: "done"}) {
++			fmt.Fprintf(&reply, "rtt %s %s\n", id, result)
++		}
++		if _, err := io.WriteString(out, reply.String()); err != nil {
++			return
++		}
++	}
++}
++
++func (d VirtualTun) measurePeer(index int, routines []RoutineSpawner) rttResult {
++	var key device.NoisePublicKey
++	if err := key.FromHex(d.Conf.Peers[index].PublicKey); err != nil {
++		return rttResult{line: "unreachable unknown"}
++	}
++	peer := d.Dev.LookupPeer(key)
++	if peer == nil { // the own public key, which WireGuard ignores
++		name := base64.StdEncoding.EncodeToString(key[:]) // abbreviated like in the log
++		return rttResult{line: fmt.Sprintf("ignored peer(%s…%s)", name[:4], name[39:43])}
++	}
++	var handshake rttResult
++	measureHandshake := func() {
++		if rtt, done, ok := d.handshakes.measure(peer, rttHandshakeTimeout); ok {
++			handshake = rttResult{fmt.Sprintf("handshake %s %.3f", peer, millis(rtt)), done}
++		} else {
++			handshake = rttResult{line: fmt.Sprintf("unreachable %s", peer)}
++		}
++	}
++	addr, pingable := d.pingAddress(index, routines)
++	if pingable && d.handshakes.unanswered(peer) {
++		measureHandshake()
++	}
++	if pingable && !d.handshakes.unanswered(peer) {
++		if low, avg, high, err := d.pingRTT(addr); err == nil {
++			return rttResult{line: fmt.Sprintf("icmp %s %s %.3f %.3f %.3f", peer, addr, millis(low), millis(avg), millis(high))}
++		}
++	}
++	if handshake.line == "" {
++		measureHandshake()
++	}
++	return handshake
++}
++
++func millis(d time.Duration) float64 {
++	return float64(d) / float64(time.Millisecond)
++}
++
++// pingAddress finds an address behind a peer: a single address in its AllowedIPs, or else the target of a
++// client tunnel. Wider AllowedIPs do not tell which of their addresses exist.
++func (d VirtualTun) pingAddress(index int, routines []RoutineSpawner) (netip.Addr, bool) {
++	var candidates []netip.Addr
++	for _, prefix := range d.Conf.Peers[index].AllowedIPs {
++		if prefix.IsSingleIP() {
++			candidates = append(candidates, prefix.Addr())
++		}
++	}
++	for _, routine := range routines {
++		var target string
++		switch routine := routine.(type) {
++		case *TCPClientTunnelConfig:
++			target = routine.Target
++		case *UDPProxyTunnelConfig:
++			target = routine.Target
++		}
++		if addr, err := netip.ParseAddrPort(target); err == nil {
++			candidates = append(candidates, addr.Addr())
++		}
++	}
++	for _, addr := range candidates {
++		if d.hasFamilyOf(addr) && d.routesTo(addr) == index {
++			return addr, true
++		}
++	}
++	return netip.Addr{}, false
++}
++
++// hasFamilyOf tells whether addr can be reached through the tunnel. An own address would only measure itself.
++func (d VirtualTun) hasFamilyOf(addr netip.Addr) bool {
++	found := false
++	for _, own := range d.Conf.Endpoint {
++		if own == addr {
++			return false
++		}
++		found = found || own.Is4() == addr.Is4()
++	}
++	return found && !addr.IsLoopback() && !addr.IsUnspecified() && !addr.IsMulticast()
++}
++
++// routesTo returns the index of the peer that WireGuard sends packets for addr to, or -1.
++func (d VirtualTun) routesTo(addr netip.Addr) int {
++	best, bits := -1, -1
++	for i, peer := range d.Conf.Peers {
++		if len(peer.AllowedIPs) == 0 && bits <= 0 {
++			best, bits = i, 0 // CreateIPCRequest allows everything then
++		}
++		for _, prefix := range peer.AllowedIPs {
++			if prefix.Contains(addr) && prefix.Bits() >= bits {
++				best, bits = i, prefix.Bits()
++			}
++		}
++	}
++	return best
++}
++
++// pingRTT ignores lost pings, but fails if the first one or all others are lost.
++func (d VirtualTun) pingRTT(addr netip.Addr) (low, avg, high time.Duration, err error) {
++	// Not counted, since it includes the handshake if the tunnel was idle.
++	if _, err := d.ping(addr, 0, rttFirstPingTimeout); err != nil {
++		return 0, 0, 0, err
++	}
++	var sum time.Duration
++	count := 0
++	for seq := 1; seq <= rttPings; seq++ {
++		time.Sleep(rttPingPause)
++		rtt, err := d.ping(addr, seq, rttPingTimeout)
++		if err != nil {
++			continue
++		}
++		if count == 0 || rtt < low {
++			low = rtt
++		}
++		high = max(high, rtt)
++		sum += rtt
++		count++
++	}
++	if count == 0 {
++		return 0, 0, 0, errors.New("no ping was answered")
++	}
++	return low, sum / time.Duration(count), high, nil
++}
++
++func (d VirtualTun) ping(addr netip.Addr, seq int, timeout time.Duration) (time.Duration, error) {
++	socket, err := d.Tnet.DialPingAddr(netip.Addr{}, addr)
++	if err != nil {
++		return 0, err
++	}
++	defer func() { _ = socket.Close() }()
++
++	var request, reply icmp.Type = ipv4.ICMPTypeEcho, ipv4.ICMPTypeEchoReply
++	protocol := 1
++	if addr.Is6() {
++		request, reply, protocol = ipv6.ICMPTypeEchoRequest, ipv6.ICMPTypeEchoReply, 58
++	}
++	data := make([]byte, 16)
++	if _, err := srand.Read(data); err != nil {
++		return 0, err
++	}
++	packet, err := (&icmp.Message{Type: request, Body: &icmp.Echo{Seq: seq, Data: data}}).Marshal(nil)
++	if err != nil {
++		return 0, err
++	}
++	if err := socket.SetReadDeadline(time.Now().Add(timeout)); err != nil {
++		return 0, err
++	}
++	start := time.Now()
++	if _, err := socket.Write(packet); err != nil {
++		return 0, err
++	}
++	buf := make([]byte, 1500)
++	for {
++		n, err := socket.Read(buf)
++		if err != nil {
++			return 0, err
++		}
++		rtt := time.Since(start)
++		message, err := icmp.ParseMessage(protocol, buf[:n])
++		if err != nil || message.Type != reply {
++			continue
++		}
++		// netstack sets the ID and only delivers replies to it.
++		if echo, ok := message.Body.(*icmp.Echo); ok && echo.Seq == seq && bytes.Equal(echo.Data, data) {
++			return rtt, nil
++		}
++	}
++}
+diff --git a/rtt_test.go b/rtt_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ccc718dca7f1cc35522a45204ecc9abe2a5e1a7d
+--- /dev/null
++++ b/rtt_test.go
+@@ -0,0 +1,381 @@
++package wireproxy
++
++import (
++	"bufio"
++	"crypto/ecdh"
++	"crypto/rand"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"reflect"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++	"unsafe"
++
++	"golang.zx2c4.com/wireguard/device"
++)
++
++const rttTestDelay = 50 * time.Millisecond // each way
++
++func newTestKey(t *testing.T) (private, public string) {
++	t.Helper()
++	key, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return hex.EncodeToString(key.Bytes()), hex.EncodeToString(key.PublicKey().Bytes())
++}
++
++// startDelayLine forwards UDP between its one client and target, delaying each packet by rttTestDelay.
++func startDelayLine(t *testing.T, target *net.UDPAddr) string {
++	front, back := listenLoopbackUDP(t, 0), listenLoopbackUDP(t, 0)
++	var client net.Addr
++	buf := make([]byte, 64*1024)
++	go func() {
++		for {
++			n, addr, err := front.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			if client == nil {
++				client = addr
++				go func() {
++					buf := make([]byte, 64*1024)
++					for {
++						n, err := back.Read(buf)
++						if err != nil {
++							return
++						}
++						packet := append([]byte(nil), buf[:n]...)
++						time.AfterFunc(rttTestDelay, func() { _, _ = front.WriteTo(packet, addr) })
++					}
++				}()
++			}
++			packet := append([]byte(nil), buf[:n]...)
++			time.AfterFunc(rttTestDelay, func() { _, _ = back.WriteTo(packet, target) })
++		}
++	}()
++	return front.LocalAddr().String()
++}
++
++func startTestTun(t *testing.T, conf *DeviceConfig) *VirtualTun {
++	t.Helper()
++	conf.MTU = 1420
++	tun, err := StartWireguard(&Configuration{Device: conf, Resolve: &ResolveConfig{}}, device.LogLevelSilent)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(tun.Dev.Close)
++	return tun
++}
++
++// startTestPeer returns a tunnel to a peer that owns 10.99.0.1 and fd99::1, seen through a delay line.
++func startTestPeer(t *testing.T, allowedIPs ...string) *VirtualTun {
++	t.Helper()
++	private, public := newTestKey(t)
++	peerPrivate, peerPublic := newTestKey(t)
++	addrs := []netip.Addr{netip.MustParseAddr("10.99.0.2"), netip.MustParseAddr("fd99::2")}
++
++	free := listenLoopbackUDP(t, 0)
++	port := free.LocalAddr().(*net.UDPAddr).Port
++	_ = free.Close()
++	startTestTun(t, &DeviceConfig{
++		SecretKey:  peerPrivate,
++		ListenPort: &port,
++		Endpoint:   []netip.Addr{netip.MustParseAddr("10.99.0.1"), netip.MustParseAddr("fd99::1")},
++		Peers: []PeerConfig{{
++			PublicKey: public, PreSharedKey: strings.Repeat("0", 64),
++			AllowedIPs: []netip.Prefix{netip.PrefixFrom(addrs[0], 32), netip.PrefixFrom(addrs[1], 128)},
++		}},
++	})
++
++	endpoint := startDelayLine(t, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
++	peer := PeerConfig{PublicKey: peerPublic, PreSharedKey: strings.Repeat("0", 64), Endpoint: &endpoint}
++	for _, prefix := range allowedIPs {
++		peer.AllowedIPs = append(peer.AllowedIPs, netip.MustParsePrefix(prefix))
++	}
++	return startTestTun(t, &DeviceConfig{SecretKey: private, Endpoint: addrs, Peers: []PeerConfig{peer}})
++}
++
++func checkRTT(t *testing.T, ms, tolerance float64) {
++	t.Helper()
++	if want := millis(2 * rttTestDelay); ms < want || ms > tolerance*want {
++		t.Fatalf("RTT %.3f ms, want about %.0f", ms, want)
++	}
++}
++
++func TestMeasurePeerPingsOverIPv4AndIPv6(t *testing.T) {
++	for _, tc := range []struct {
++		allowedIP, addr string
++		routines        []RoutineSpawner
++	}{
++		{"10.99.0.1/32", "10.99.0.1", nil},
++		{"fd99::1/128", "fd99::1", nil},
++		{"0.0.0.0/0", "10.99.0.1", []RoutineSpawner{&TCPClientTunnelConfig{Target: "10.99.0.1:25565"}}},
++		{"10.99.0.0/24", "10.99.0.1", []RoutineSpawner{&UDPProxyTunnelConfig{Target: "10.99.0.1:24454"}}},
++	} {
++		tun := startTestPeer(t, tc.allowedIP)
++		result := tun.measurePeer(0, tc.routines).String()
++		var peer, addr string
++		var low, avg, high float64
++		if _, err := fmt.Sscanf(result, "icmp %s %s %f %f %f", &peer, &addr, &low, &avg, &high); err != nil {
++			t.Fatalf("%s: %q: %v", tc.allowedIP, result, err)
++		}
++		if addr != tc.addr || !strings.HasPrefix(peer, "peer(") || low > avg || avg > high {
++			t.Fatalf("%s: %q", tc.allowedIP, result)
++		}
++		checkRTT(t, low, 1.8) // Less than two round trips, so without the handshake before the first ping.
++	}
++}
++
++func TestMeasurePeerFallsBackToHandshake(t *testing.T) {
++	for name, allowedIP := range map[string]string{
++		"no reply to pings": "10.99.0.77/32",
++		"unknown address":   "0.0.0.0/0",
++	} {
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			tun := startTestPeer(t, allowedIP)
++			result := tun.measurePeer(0, nil).String()
++			var peer string
++			var ms float64
++			var age float64
++			if _, err := fmt.Sscanf(result, "handshake %s %f %f", &peer, &ms, &age); err != nil {
++				t.Fatalf("%q: %v", result, err)
++			}
++			checkRTT(t, ms, 3) // includes the key exchange
++
++			// WireGuard refuses another handshake now, so this has to report the same one.
++			var key device.NoisePublicKey
++			_ = key.FromHex(tun.Conf.Peers[0].PublicKey)
++			rtt, _, ok := tun.handshakes.measure(tun.Dev.LookupPeer(key), time.Second)
++			if !ok || fmt.Sprintf("%.3f", millis(rtt)) != fmt.Sprintf("%.3f", ms) {
++				t.Fatalf("%v %v after %q", rtt, ok, result)
++			}
++		})
++	}
++}
++
++func TestPingAddressSkipsAddressesThatDoNotMeasureThePeer(t *testing.T) {
++	prefixes := func(list ...string) (peer PeerConfig) {
++		for _, prefix := range list {
++			peer.AllowedIPs = append(peer.AllowedIPs, netip.MustParsePrefix(prefix))
++		}
++		return peer
++	}
++	tun := VirtualTun{Conf: &DeviceConfig{
++		Endpoint: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
++		Peers: []PeerConfig{
++			prefixes("10.0.0.0/8"),
++			prefixes("10.1.0.0/16"),
++			prefixes("10.0.0.2/32", "fd00::1/128", "127.0.0.1/32"), // own address, no IPv6 here, loopback
++			prefixes("10.2.0.1/32"),
++			{}, // everything else
++		},
++	}}
++	routines := []RoutineSpawner{
++		&TCPServerTunnelConfig{Target: "10.3.0.3:1"},
++		&TCPClientTunnelConfig{Target: "host.test:1"},
++		&TCPClientTunnelConfig{Target: "10.1.0.5:1"},
++	}
++	for i, want := range []string{"", "10.1.0.5", "", "10.2.0.1", ""} {
++		addr, ok := tun.pingAddress(i, routines)
++		if ok != (want != "") || ok && addr.String() != want {
++			t.Errorf("peer %d: got %v %v, want %q", i, addr, ok, want)
++		}
++	}
++}
++
++func TestServeRTTAnswersEachRequestAndEndsWithItsInput(t *testing.T) {
++	tun := startTestPeer(t, "10.99.0.1/32")
++	in, requests := io.Pipe()
++	replies, out := io.Pipe()
++	done := make(chan struct{})
++	go func() {
++		tun.ServeRTT(nil, in, out)
++		close(done)
++	}()
++
++	lines := bufio.NewScanner(replies)
++	for _, id := range []string{"1", "2"} {
++		if _, err := io.WriteString(requests, id+"\n"); err != nil {
++			t.Fatal(err)
++		}
++		for _, want := range []string{"rtt " + id + " icmp peer(", "rtt " + id + " done"} {
++			if !lines.Scan() || !strings.HasPrefix(lines.Text(), want) {
++				t.Fatalf("got %q, want %q", lines.Text(), want)
++			}
++		}
++	}
++	_ = requests.Close()
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("ServeRTT did not return at the end of its input")
++	}
++}
++
++func TestServeRTTAgesAHandshakeWhileOtherPeersAreMeasured(t *testing.T) {
++	t.Parallel()
++	tun := startTestPeer(t, "0.0.0.0/0")
++	addDeadPeer(t, tun, "10.98.0.0/24")
++	var out strings.Builder
++	tun.ServeRTT(nil, strings.NewReader("1\n"), &out)
++	var peer string
++	var ms, age float64
++	if _, err := fmt.Sscanf(out.String(), "rtt 1 handshake %s %f %f", &peer, &ms, &age); err != nil {
++		t.Fatalf("%q: %v", out.String(), err)
++	}
++	// The handshake ends at once, and the reply waits for the unreachable peer.
++	if limit := rttHandshakeTimeout.Seconds(); age < limit-1 || age > limit+1 {
++		t.Errorf("age %.3f s, want about %.0f", age, limit)
++	}
++}
++
++// addDeadPeer adds a peer whose endpoint never answers, and returns its index and the peer.
++func addDeadPeer(t *testing.T, tun *VirtualTun, allowedIP string) (int, *device.Peer) {
++	t.Helper()
++	_, public := newTestKey(t)
++	endpoint := listenLoopbackUDP(t, 0).LocalAddr().String()
++	if err := tun.Dev.IpcSet("public_key=" + public + "\nendpoint=" + endpoint + "\nallowed_ip=" + allowedIP + "\n"); err != nil {
++		t.Fatal(err)
++	}
++	tun.Conf.Peers = append(tun.Conf.Peers, PeerConfig{
++		PublicKey: public, AllowedIPs: []netip.Prefix{netip.MustParsePrefix(allowedIP)},
++	})
++	var key device.NoisePublicKey
++	if err := key.FromHex(public); err != nil {
++		t.Fatal(err)
++	}
++	return len(tun.Conf.Peers) - 1, tun.Dev.LookupPeer(key)
++}
++
++// handshakeAttempts reads the unexported counter after which wireguard-go gives up on a peer.
++func handshakeAttempts(peer *device.Peer) *atomic.Uint32 {
++	field := reflect.ValueOf(peer).Elem().FieldByName("timers").FieldByName("handshakeAttempts")
++	return (*atomic.Uint32)(unsafe.Pointer(field.UnsafeAddr()))
++}
++
++func TestServeRTTReportsEveryPeerIfOneIsUnreachable(t *testing.T) {
++	t.Parallel()
++	tun := startTestPeer(t, "10.99.0.1/32")
++	_, dead := addDeadPeer(t, tun, "10.98.0.0/24")
++	var initiations atomic.Int32
++	go func() {
++		last := time.Time{}
++		for ; t.Context().Err() == nil; time.Sleep(5 * time.Millisecond) {
++			if sent := tun.handshakes.timesOf(dead).sent; sent != last {
++				last = sent
++				initiations.Add(1)
++			}
++		}
++	}()
++	attempts := handshakeAttempts(dead)
++	attempts.Store(7)
++
++	var out strings.Builder
++	tun.ServeRTT(nil, strings.NewReader("1\n"), &out)
++	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
++	if len(lines) != 3 || !strings.HasPrefix(lines[0], "rtt 1 icmp peer(") ||
++		lines[1] != "rtt 1 unreachable "+dead.String() || lines[2] != "rtt 1 done" {
++		t.Fatalf("got %q", lines)
++	}
++	// One initiation by the measurement, and the one that WireGuard repeats and counts itself.
++	if got := initiations.Load(); got != 2 {
++		t.Errorf("%d handshake initiations, want 2", got)
++	}
++	if got := attempts.Load(); got != 8 {
++		t.Errorf("the counter of failed handshakes went from 7 to %d, want 8", got)
++	}
++}
++
++// A ping to a peer that does not answer handshakes would reset the counter, like any other packet does.
++func TestMeasurePeerDoesNotPingWhileAHandshakeIsUnanswered(t *testing.T) {
++	for name, tc := range map[string]struct {
++		allowedIP string
++		routines  []RoutineSpawner
++	}{
++		"single address": {"10.98.0.1/32", nil},
++		"client tunnel":  {"10.98.0.0/24", []RoutineSpawner{&TCPClientTunnelConfig{Target: "10.98.0.1:25565"}}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			tun := startTestPeer(t, "10.99.0.1/32")
++			index, dead := addDeadPeer(t, tun, tc.allowedIP)
++			if addr, ok := tun.pingAddress(index, tc.routines); !ok || addr.String() != "10.98.0.1" {
++				t.Fatalf("would not ping: %v %v", addr, ok)
++			}
++			if err := dead.SendHandshakeInitiation(false); err != nil {
++				t.Fatal(err)
++			}
++			attempts := handshakeAttempts(dead)
++			attempts.Store(7)
++			if got := tun.measurePeer(index, tc.routines).String(); got != "unreachable "+dead.String() {
++				t.Errorf("got %q", got)
++			}
++			if got := attempts.Load(); got != 8 { // the one that WireGuard repeats meanwhile
++				t.Errorf("the counter of failed handshakes went from 7 to %d, want 8", got)
++			}
++		})
++	}
++}
++
++// The other tests cover a peer without an unanswered handshake.
++func TestMeasurePeerPingsOnceAnUnansweredHandshakeIsAnswered(t *testing.T) {
++	for allowedIP, want := range map[string]string{"10.99.0.1/32": "icmp", "10.99.0.77/32": "handshake"} {
++		t.Run(want, func(t *testing.T) {
++			t.Parallel()
++			tun := startTestPeer(t, allowedIP)
++			var key device.NoisePublicKey
++			_ = key.FromHex(tun.Conf.Peers[0].PublicKey)
++			peer := tun.Dev.LookupPeer(key)
++			if err := peer.SendHandshakeInitiation(false); err != nil {
++				t.Fatal(err)
++			}
++			if !tun.handshakes.unanswered(peer) {
++				t.Fatal("answered before the delay")
++			}
++			start := time.Now()
++			if got := tun.measurePeer(0, nil).String(); !strings.HasPrefix(got, want+" ") {
++				t.Errorf("got %q, want %s", got, want)
++			}
++			if took := time.Since(start); took > 4*time.Second {
++				t.Errorf("took %v, so it waited for a second handshake", took)
++			}
++		})
++	}
++}
++
++func TestMeasurePeerReportsThatWireGuardIgnoresTheOwnKey(t *testing.T) {
++	tun := startTestPeer(t, "10.99.0.1/32")
++	private, _ := newTestKey(t)
++	raw, _ := hex.DecodeString(private)
++	key, err := ecdh.X25519().NewPrivateKey(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	public := hex.EncodeToString(key.PublicKey().Bytes())
++	endpoint := "127.0.0.1:1"
++	own := startTestTun(t, &DeviceConfig{
++		SecretKey: private,
++		Endpoint:  []netip.Addr{netip.MustParseAddr("10.97.0.2")},
++		Peers: []PeerConfig{{
++			PublicKey: public, PreSharedKey: strings.Repeat("0", 64), Endpoint: &endpoint,
++			AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.97.0.1/32")},
++		}},
++	})
++	// The same abbreviation as in the log: that of a tunnel that does have this peer.
++	if err := tun.Dev.IpcSet("public_key=" + public + "\n"); err != nil {
++		t.Fatal(err)
++	}
++	var name device.NoisePublicKey
++	_ = name.FromHex(public)
++	want := "ignored " + tun.Dev.LookupPeer(name).String()
++	if got := own.measurePeer(0, nil).String(); got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
 diff --git a/tcp_server_tunnel.go b/tcp_server_tunnel.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..6840d9a1f49f9e51192bf2ffdc87db4d9ea96eca
@@ -882,3 +1651,24 @@ index 0000000000000000000000000000000000000000..78b0268b28d6085426d84eaf8db9e86b
 +		}
 +	}
 +}
+diff --git a/wireguard.go b/wireguard.go
+index 0606eb88d20b1dde65c7f5f834ba3f2a7cd19acb..a6fe1a7f0da90716bb222c349a6a7b9244f91f4c 100644
+--- a/wireguard.go
++++ b/wireguard.go
+@@ -71,7 +71,8 @@ func StartWireguard(conf *Configuration, logLevel int) (*VirtualTun, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(logLevel, ""))
++	handshakes := newHandshakeTimer()
++	dev := device.NewDevice(tun, conn.NewDefaultBind(), handshakes.wrap(device.NewLogger(logLevel, "")))
+ 	err = dev.IpcSet(setting.IpcRequest)
+ 	if err != nil {
+ 		dev.Close()
+@@ -110,5 +111,6 @@ func StartWireguard(conf *Configuration, logLevel int) (*VirtualTun, error) {
+ 		SystemDNS:      len(setting.DNS) == 0,
+ 		PingRecord:     make(map[string]uint64),
+ 		PingRecordLock: new(sync.Mutex),
++		handshakes:     handshakes,
+ 	}, nil
+ }

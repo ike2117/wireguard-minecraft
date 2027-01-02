@@ -96,7 +96,7 @@ public final class FabricWireGuardBootstrap implements DedicatedServerModInitial
 
     /**
      * Reflectively hooks Fabric API's {@code CommandRegistrationCallback.EVENT} (v2 on MC 1.19+, v1 on MC 1.18)
-     * when present to register OP/console-gated {@code /wireguard} and {@code /wg} commands.
+     * when present to register OP/console-gated {@code /wireguard} and {@code /wg} commands, and {@code /rtt}.
      */
     private void registerFabricApiCommandHook() {
         for (String version : new String[] { "v2", "v1" }) {
@@ -118,6 +118,6 @@ public final class FabricWireGuardBootstrap implements DedicatedServerModInitial
                 return;
             }
         }
-        logger().info("Fabric API not found; /wireguard commands are unavailable.");
+        logger().info("Fabric API not found; /wireguard and /rtt are unavailable.");
     }
 }
